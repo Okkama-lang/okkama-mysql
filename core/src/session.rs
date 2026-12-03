@@ -164,7 +164,7 @@ impl Session {
         Op::spawn(move |signal| async move {
             let deadline = session.deadline();
             let mut guard = session.lock(&signal, Operation::Executing).await?;
-            let outcome = session
+            session
                 .guarded(&mut guard, &signal, deadline, Operation::Executing, move |link: &mut Link| {
                     Box::pin(async move {
                         if params.is_empty() {
@@ -184,8 +184,7 @@ impl Session {
                         })
                     })
                 })
-                .await;
-            outcome
+                .await
         })
     }
 
@@ -332,10 +331,10 @@ impl Session {
         crate::runtime::runtime().spawn(async move {
             let bound = session.config.close_timeout + session.config.interrupt_grace;
             let link = tokio::time::timeout(bound, session.link.lock()).await;
-            if let Ok(mut link) = link {
-                if let Some(link) = link.take() {
-                    let _ = tokio::time::timeout(session.config.close_timeout, link.conn.disconnect()).await;
-                }
+            if let Ok(mut link) = link
+                && let Some(link) = link.take()
+            {
+                let _ = tokio::time::timeout(session.config.close_timeout, link.conn.disconnect()).await;
             }
             session.closing.send_replace(true);
         });
@@ -406,10 +405,10 @@ impl Session {
     {
         let link = guard.as_mut().ok_or_else(|| lost(operation))?;
         let result = self.interruptible(work(link), signal, deadline, operation).await;
-        if let Err(failure) = &result {
-            if failure.breaks_connection() {
-                guard.take();
-            }
+        if let Err(failure) = &result
+            && failure.breaks_connection()
+        {
+            guard.take();
         }
         result
     }
@@ -666,13 +665,13 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         // Released without close(): say goodbye in the background.
-        if let Ok(mut link) = self.link.try_lock() {
-            if let Some(link) = link.take() {
-                let bound = self.config.close_timeout;
-                crate::runtime::runtime().spawn(async move {
-                    let _ = tokio::time::timeout(bound, link.conn.disconnect()).await;
-                });
-            }
+        if let Ok(mut link) = self.link.try_lock()
+            && let Some(link) = link.take()
+        {
+            let bound = self.config.close_timeout;
+            crate::runtime::runtime().spawn(async move {
+                let _ = tokio::time::timeout(bound, link.conn.disconnect()).await;
+            });
         }
     }
 }
