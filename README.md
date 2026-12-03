@@ -18,7 +18,7 @@ needs the unpublished Rust SDK, so CI cannot run those jobs yet.
 
 | Component | Version | Notes |
 |---|---|---|
-| Okkama / Blade | 0.7.2 (release archives) | Native extensions need ABI 1, which loads on Unix only. Tested on macOS arm64 and Linux x86_64. |
+| Okkama / Blade | 0.7.2 (release archives) | Native extensions need ABI 1, which loads on Unix only. macOS arm64 is fully verified. On Linux x86_64 the end-to-end tests pass and Blade sync/check works, but Blade build was not run there (see [docs/verification.md](docs/verification.md)). |
 | Native ABI | 1 (`OKKAMA_EXT_ABI`) | Matched exactly by the host. |
 | Okkama Rust SDK | `okkama-ext` 0.1.0, revision d208221d1 (#1238) | **Not published** yet (no crates.io release, not in a public repository). See [Installation](#installation). |
 | Rust | 1.97 or newer, edition 2024 | Blade runs `cargo build --release --locked`. |
@@ -381,6 +381,7 @@ The test settings are `MYSQL_TEST_HOST`, `MYSQL_TEST_PORT` (33061), `MYSQL_TEST_
 | `tests/` | `live.ok`, test SQL, expected README output. |
 | `scripts/` | The test server, test certificates, the consumer smoke and README extraction. |
 | `docs/design.md` | Client choice, threading and cancellation design. |
+| `docs/verification.md` | What was run where, with results. |
 
 ## License
 

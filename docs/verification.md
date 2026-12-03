@@ -1,0 +1,91 @@
+# Verification record
+
+Results of the checks run on 2026-12-03 and 2026-12-04 for 0.1.0 on `work/mysql-package`, with
+released Okkama/Blade 0.7.2. The release archives were downloaded, checked against their
+`.sha256` and installed with `install.sh --prefix` into a private prefix. Hosted CI is described
+in the README under "What CI can and cannot check".
+
+## Servers
+
+The servers are throwaway Docker containers started by `scripts/mysql-up.sh`, with TLS
+certificates from `scripts/test-certs.sh` (a private CA plus an unrelated CA for negative
+tests) and data from `tests/sql/init.sql`. The accounts are `okkama`, `okkama_tls` (REQUIRE
+SSL) and `okkama_ro` (SELECT only).
+
+| Server | Version |
+|---|---|
+| MySQL | 8.4.13 (`mysql:8.4`) |
+| MariaDB | 11.4.14 (`mariadb:11.4`) |
+
+## macOS arm64 (host)
+
+| Check | MySQL 8.4 | MariaDB 11.4 |
+|---|---|---|
+| core unit tests (`cargo test --lib`) | pass | (no server needed) |
+| core integration tests (`core/tests/live.rs`, 12 tests) | 12/12 | 12/12 |
+| Okkama module tests (`okkama run -t src/mysql.ok`) | pass | (no server needed) |
+| Okkama end-to-end through the native library (`tests/live.ok`, 14 checks), also under `OKKAMA_EXT_CHECK=1` and repeated 3 times | 14/14 | 14/14 |
+| Independent Blade project from `git archive HEAD`, pinned path dependency, `blade sync` / `blade build` / `blade run`, both README examples, output compared, `blade run --no-native` refuses | pass | not run |
+
+## Linux x86_64 (Docker `linux/amd64` under emulation on the same host)
+
+The library was cross-built in a native arm64 `rust:1.97-bookworm` container
+(`--target x86_64-unknown-linux-gnu`, `cargo build --release --locked`, cross gcc). It is an
+ELF x86-64 shared object. The released Linux Okkama 0.7.2 ran it in a `linux/amd64` container
+that shares the MySQL container's network, so TLS to 127.0.0.1 is verified against the
+certificate.
+
+| Check | Result |
+|---|---|
+| `okkama ext declare` of the `.so` | matches `src/native.ok` |
+| `tests/live.ok` through the native library, MySQL 8.4 | 14/14 |
+| `okkama run -t src/mysql.ok` | pass |
+| Independent Blade project: `blade sync` and `okkama check` of the README quickstart | pass |
+| `blade build` / `blade run` on Linux | **not done**: rustc segfaults under qemu emulation, so Blade cannot run Cargo there. The CI job runs it natively on x86_64 once the SDK is public (issue #4). |
+
+The Rust core's unit and integration tests also run natively on x86_64 in hosted CI
+(ubuntu-24.04, MySQL 8.4 with TLS).
+
+## What the checks cover
+
+- **TLS**:
+  - Verified handshake by IP address and by host name, with `Ssl_version` read back.
+  - An unrelated CA is refused (`MYSQL_TLS_CERTIFICATE`).
+  - The bundled roots refuse the private CA.
+  - A REQUIRE SSL account is refused over plain TCP (1045).
+- **Types**:
+  - Every column of `kinds` decodes identically through the text and binary protocols:
+    integers including `BIGINT UNSIGNED` max and `BIGINT` min, `DECIMAL(65,30)`, `FLOAT`,
+    `DOUBLE`, `BIT`, `YEAR`, UTF-8 text, `BINARY`, `VARBINARY`, `BLOB`, `ENUM`, `SET`, `JSON`,
+    `DATE`, `TIME` (negative, fractional), `DATETIME(6)`, `TIMESTAMP(3)`, and an all-NULL row.
+  - Parameters round-trip: unsigned 64-bit, integers beyond 64 bits, decimals, floats,
+    bytes, booleans, NULL, and text that looks like SQL.
+- **Writes**: affected rows, `LAST_INSERT_ID`, and warnings.
+- **Transactions**:
+  - Commit, and rollback with every isolation level used.
+  - A read-only transaction refuses writes (1792).
+  - A transaction dropped without commit is rolled back before the next statement.
+  - `TransactionEnded` after the end.
+- **Errors**:
+  - SQLSTATE and kind for duplicate key (23000), syntax (42000), unknown table (42S02),
+    permission (42000/1142) and wrong password (28000/1045).
+  - Parameter-count errors leave the connection usable.
+  - The server text is not forwarded.
+  - Plus `NoRows`, `TooManyRows`, `QueryLimitExceeded` and `RowsEnded`.
+- **Pool** (std `DbPreparedPool` over `MysqlAcquiring`, and `DbPool` over `MysqlConnector`):
+  - A third lease beyond `maximum: 2` fails after the 0.5 s acquisition timeout.
+  - A connection killed with `KILL CONNECTION` is replaced, and the pool works again,
+    including prepared statements through a lease.
+- **Concurrency**: four Okkama tasks on four connections, `SLEEP(0.5)` each, finish in about
+  0.52 s.
+- **Cancellation**:
+  - A 300 ms `Within` around `SLEEP(20)` releases the caller in about 340 ms.
+  - The statement leaves `information_schema.PROCESSLIST` within about 60 ms (MySQL) or
+    5 ms (MariaDB).
+  - The interrupt counter shows one `KILL QUERY`, and the connection is reused afterwards.
+  - Dropping an operation cancels it too (core).
+- **Statement timeout**: `MYSQL_TIMEOUT` after 300 ms, and the connection is reused.
+- **Close**: a running `SLEEP(30)` is interrupted, `settled()` returns in about 210 ms, and
+  later work throws `DbClosed`.
+- **Busy**: an open row reader makes the connection `DbBusy`. An early close of a
+  100 000-row result recovers the connection in well under the bound.
