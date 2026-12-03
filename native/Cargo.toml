@@ -1,0 +1,28 @@
+[package]
+name = "okkama-mysql-native"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+description = "Okkama native extension mysql/native: the SDK glue over okkama-mysql-core"
+
+[lib]
+name = "okkama_mysql"
+crate-type = ["cdylib"]
+
+[dependencies]
+# The Rust SDK as it will be published (#1238). It is not on crates.io yet:
+# until it is, the consumer points Cargo at an SDK copy with [patch.crates-io]
+# in .cargo/config.toml (see docs/building.md). This package ships no SDK code.
+okkama-ext = "0.1.0"
+okkama-mysql-core = { path = "../core" }
+
+[workspace]
+
+[profile.release]
+# Panics must unwind: the SDK turns them into OKK_PANIC.
+panic = "unwind"
+# With no debug info at all, the macOS linker of Xcode 27 (ld-27106) writes a
+# dylib that dyld refuses ("mis-aligned LINKEDIT string pool"); line tables
+# avoid it. See docs/building.md.
+debug = "line-tables-only"
