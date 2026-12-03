@@ -67,8 +67,9 @@ published (`okkama-ext = "0.1.0"`) and ships no SDK code. Until it is published,
 
 This program uses TLS with certificate verification, a parameterized query and a transaction.
 It reads `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD` and `MYSQL_CA` (a PEM file of
-trusted roots). CI extracts it from this README and runs it against the test server. It prints
-`Ada has a balance` and `total 350.5001`.
+trusted roots). `scripts/readme-examples.sh` extracts it from this README. CI compiles it in an independent
+Blade project, and `scripts/consumer-smoke.sh` builds and runs it against the test server, but
+only where the SDK is available (see below). It prints `Ada has a balance` and `total 350.5001`.
 
 <!-- example: quickstart -->
 ```okkama
