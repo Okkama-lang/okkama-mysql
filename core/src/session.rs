@@ -14,8 +14,8 @@ use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Params, QueryResult, Statement, TextProtocol, Value};
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, watch};
 
@@ -143,8 +143,12 @@ impl Session {
             return Err(Failure::new(Kind::Connection, Operation::Executing, "closed", "the connection was closed"));
         }
         if self.cursor.load(Ordering::SeqCst) != 0 {
-            return Err(Failure::new(Kind::Busy, Operation::Executing, "busy",
-                "a row reader is still open on this connection"));
+            return Err(Failure::new(
+                Kind::Busy,
+                Operation::Executing,
+                "busy",
+                "a row reader is still open on this connection",
+            ));
         }
         Ok(())
     }
@@ -192,8 +196,12 @@ impl Session {
         }
         let id = CURSOR_IDS.fetch_add(1, Ordering::SeqCst);
         if self.cursor.compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            return Op::ready(Err(Failure::new(Kind::Busy, Operation::Executing, "busy",
-                "a row reader is still open on this connection")));
+            return Op::ready(Err(Failure::new(
+                Kind::Busy,
+                Operation::Executing,
+                "busy",
+                "a row reader is still open on this connection",
+            )));
         }
         let session = self.clone();
         Op::spawn(move |signal| async move {
@@ -237,8 +245,12 @@ impl Session {
             return Op::ready(Err(failure));
         }
         if self.in_transaction() {
-            return Op::ready(Err(Failure::new(Kind::Busy, Operation::Executing, "busy",
-                "a transaction is already open on this connection")));
+            return Op::ready(Err(Failure::new(
+                Kind::Busy,
+                Operation::Executing,
+                "busy",
+                "a transaction is already open on this connection",
+            )));
         }
         let session = self.clone();
         Op::spawn(move |signal| async move {
@@ -284,7 +296,12 @@ impl Session {
 
     /// Leaves an open transaction behind: the next operation rolls it back.
     pub fn abandon_transaction(&self) {
-        let _ = self.transaction.compare_exchange(OPEN_TRANSACTION, ABANDONED_TRANSACTION, Ordering::SeqCst, Ordering::SeqCst);
+        let _ = self.transaction.compare_exchange(
+            OPEN_TRANSACTION,
+            ABANDONED_TRANSACTION,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
     }
 
     /// COM_PING.
@@ -399,7 +416,13 @@ impl Session {
 
     /// Awaits future unless cancelled, timed out or shut down; then KILL QUERY
     /// and a bounded wait for the statement to stop.
-    async fn interruptible<T, F, S>(&self, future: F, signal: &S, deadline: Option<Instant>, operation: Operation) -> Result<T, Failure>
+    async fn interruptible<T, F, S>(
+        &self,
+        future: F,
+        signal: &S,
+        deadline: Option<Instant>,
+        operation: Operation,
+    ) -> Result<T, Failure>
     where
         F: Future<Output = mysql_async::Result<T>>,
         S: Watch,
@@ -435,8 +458,12 @@ impl Session {
                 Failure::new(reason, operation, code, format!("{what}; the server stopped the statement"))
             }
             _ => {
-                let mut failure = Failure::new(reason, operation, code,
-                    format!("{what}; the statement did not stop in time, so the connection was dropped"));
+                let mut failure = Failure::new(
+                    reason,
+                    operation,
+                    code,
+                    format!("{what}; the statement did not stop in time, so the connection was dropped"),
+                );
                 failure.connection_lost = true;
                 failure
             }
@@ -448,7 +475,13 @@ impl Session {
     }
 
     /// Opens a result set and streams it into a cursor.
-    async fn stream(self: Arc<Self>, id: u64, source: Source, batch: usize, signal: Arc<OpSignal>) -> Result<Arc<Cursor>, Failure> {
+    async fn stream(
+        self: Arc<Self>,
+        id: u64,
+        source: Source,
+        batch: usize,
+        signal: Arc<OpSignal>,
+    ) -> Result<Arc<Cursor>, Failure> {
         let deadline = self.deadline();
         let mut guard = self.lock(&signal, Operation::Executing).await?;
         let (opened_tx, mut opened_rx) = mpsc::channel::<Result<Vec<ColumnInfo>, Failure>>(1);
@@ -459,7 +492,8 @@ impl Session {
         // The streaming task keeps the connection until the result is read
         // through (or abandoned), so later operations wait for it.
         crate::runtime::runtime().spawn(async move {
-            let outcome = session.pump(&mut guard, source, batch, &signal, deadline, &stopping, &opened_tx, &rows_tx).await;
+            let outcome =
+                session.pump(&mut guard, source, batch, &signal, deadline, &stopping, &opened_tx, &rows_tx).await;
             if let Err(failure) = outcome {
                 if failure.breaks_connection() {
                     guard.take();
@@ -498,19 +532,28 @@ impl Session {
         let link = guard.as_mut().ok_or_else(|| lost(Operation::Executing))?;
         match source {
             Source::Text(sql) => {
-                let result = self
-                    .interruptible(link.conn.query_iter(sql), signal, deadline, Operation::Executing)
-                    .await?;
+                let result =
+                    self.interruptible(link.conn.query_iter(sql), signal, deadline, Operation::Executing).await?;
                 self.drain(result, batch, deadline, stop, opened, rows).await
             }
             Source::Adhoc(sql, params) => {
                 let statement = self
-                    .interruptible(cached(link, &sql, self.config.statement_cache), signal, deadline, Operation::Preparing)
+                    .interruptible(
+                        cached(link, &sql, self.config.statement_cache),
+                        signal,
+                        deadline,
+                        Operation::Preparing,
+                    )
                     .await?;
                 arity(&statement, params.len()).map_err(|error| Failure::from_mysql(&error, Operation::Executing))?;
                 let values: Vec<Value> = params.into_iter().map(Param::into_value).collect();
                 let result = self
-                    .interruptible(link.conn.exec_iter(&statement, Params::Positional(values)), signal, deadline, Operation::Executing)
+                    .interruptible(
+                        link.conn.exec_iter(&statement, Params::Positional(values)),
+                        signal,
+                        deadline,
+                        Operation::Executing,
+                    )
                     .await?;
                 self.drain(result, batch, deadline, stop, opened, rows).await
             }
@@ -518,7 +561,12 @@ impl Session {
                 arity(&statement, params.len()).map_err(|error| Failure::from_mysql(&error, Operation::Executing))?;
                 let values: Vec<Value> = params.into_iter().map(Param::into_value).collect();
                 let result = self
-                    .interruptible(link.conn.exec_iter(&statement, Params::Positional(values)), signal, deadline, Operation::Executing)
+                    .interruptible(
+                        link.conn.exec_iter(&statement, Params::Positional(values)),
+                        signal,
+                        deadline,
+                        Operation::Executing,
+                    )
                     .await?;
                 self.drain(result, batch, deadline, stop, opened, rows).await
             }
@@ -537,7 +585,8 @@ impl Session {
         opened: &mpsc::Sender<Result<Vec<ColumnInfo>, Failure>>,
         rows: &mpsc::Sender<Result<Vec<Vec<Cell>>, Failure>>,
     ) -> Result<(), Failure> {
-        let columns: Vec<ColumnInfo> = result.columns().map(|c| c.iter().map(ColumnInfo::new).collect()).unwrap_or_default();
+        let columns: Vec<ColumnInfo> =
+            result.columns().map(|c| c.iter().map(ColumnInfo::new).collect()).unwrap_or_default();
         if opened.send(Ok(columns.clone())).await.is_err() {
             // Nobody will read: discard the answer.
             return self.discard(result, deadline).await;
@@ -584,7 +633,11 @@ impl Session {
     }
 
     /// Reads and drops the rest of an answer nobody wants, bounded in time.
-    async fn discard<P: mysql_async::prelude::Protocol>(&self, result: QueryResult<'_, '_, P>, deadline: Option<Instant>) -> Result<(), Failure> {
+    async fn discard<P: mysql_async::prelude::Protocol>(
+        &self,
+        result: QueryResult<'_, '_, P>,
+        deadline: Option<Instant>,
+    ) -> Result<(), Failure> {
         let quick = Instant::now() + Duration::from_millis(200);
         let limit = deadline.map_or(quick, |deadline| deadline.min(quick));
         let dropping = result.drop_result();
@@ -695,8 +748,12 @@ async fn kill_query(config: Arc<Config>, thread: u32) {
 }
 
 fn lost(operation: Operation) -> Failure {
-    let mut failure = Failure::new(Kind::Connection, operation, "MYSQL_LOST",
-        "the connection was lost by an earlier failure or interruption");
+    let mut failure = Failure::new(
+        Kind::Connection,
+        operation,
+        "MYSQL_LOST",
+        "the connection was lost by an earlier failure or interruption",
+    );
     failure.connection_lost = true;
     failure
 }
@@ -769,8 +826,12 @@ impl Prepared {
         let session = self.session.clone();
         let id = CURSOR_IDS.fetch_add(1, Ordering::SeqCst);
         if session.cursor.compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            return Op::ready(Err(Failure::new(Kind::Busy, Operation::Executing, "busy",
-                "a row reader is still open on this connection")));
+            return Op::ready(Err(Failure::new(
+                Kind::Busy,
+                Operation::Executing,
+                "busy",
+                "a row reader is still open on this connection",
+            )));
         }
         let statement = self.statement.clone();
         Op::spawn(move |signal| async move {
@@ -825,7 +886,12 @@ impl Cursor {
     /// The next batch; empty at the end.
     pub fn fetch(self: &Arc<Self>) -> Op<Vec<Vec<Cell>>> {
         if self.closed() {
-            return Op::ready(Err(Failure::new(Kind::Connection, Operation::Fetching, "closed", "the row reader was closed")));
+            return Op::ready(Err(Failure::new(
+                Kind::Connection,
+                Operation::Fetching,
+                "closed",
+                "the row reader was closed",
+            )));
         }
         if self.ended() {
             return Op::ready(Ok(Vec::new()));

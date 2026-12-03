@@ -1116,14 +1116,17 @@ hidden object MysqlValue does DbValueWriting {
     }
 }
 
-// A decimal in plain notation ("1000", "-0.05"), which MySQL converts exactly.
-hidden object MysqlDecimalText {
+// A decimal in MySQL's plain notation ("1000", "-0.05", "350.5001"), the
+// form values are bound in; Decimal.string() may use an exponent ("1e3").
+object MysqlDecimalText {
     has origin is Decimal;
 
+    // The text of origin.
     MysqlDecimalText(origin is Decimal) {
         self.origin = origin;
     }
 
+    // The digits, without an exponent.
     string() is string {
         let coefficient = origin.coefficient();
         let exponent = origin.exponent();

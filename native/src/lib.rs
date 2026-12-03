@@ -519,7 +519,14 @@ fn cursor_texts(cursor: &Cursor) -> Vec<String> {
         .columns()
         .iter()
         .flat_map(|c| {
-            [c.name.clone(), c.declaration.clone(), c.original_name.clone(), c.table.clone(), c.original_table.clone(), c.schema.clone()]
+            [
+                c.name.clone(),
+                c.declaration.clone(),
+                c.original_name.clone(),
+                c.table.clone(),
+                c.original_table.clone(),
+                c.schema.clone(),
+            ]
         })
         .collect()
 }
@@ -531,7 +538,15 @@ fn cursor_numbers(cursor: &Cursor) -> Vec<i64> {
         .0
         .columns()
         .iter()
-        .flat_map(|c| [i64::from(c.type_code), i64::from(c.flags), i64::from(c.charset), i64::from(c.decimals), i64::from(c.length)])
+        .flat_map(|c| {
+            [
+                i64::from(c.type_code),
+                i64::from(c.flags),
+                i64::from(c.charset),
+                i64::from(c.decimals),
+                i64::from(c.length),
+            ]
+        })
         .collect()
 }
 

@@ -1,9 +1,389 @@
 # okkama-mysql
 
-MySQL driver package for [Okkama](https://github.com/Okkama-lang/okkama), built as a Blade
-package with a native extension (C ABI 1, Rust SDK `okkama-ext`).
+A MySQL (and MariaDB) driver for [Okkama](https://github.com/Okkama-lang/okkama). It is a Blade
+package: Okkama modules in `src/` speak Okkama's portable `db` roles, and a native extension
+(C ABI 1, built with the Okkama Rust SDK) wraps the Rust client
+[mysql_async](https://crates.io/crates/mysql_async).
 
-Status: work in progress on branch `work/mysql-package`.
+Code written against `DbConnection`, `DbPool`, `Query`, `Transaction` and `PreparedStatement`
+runs on it unchanged. MySQL-specific extras include insert ids, column details, cancellation
+counters and timeouts.
 
-License: not chosen yet. The owner has not picked a license for this repository; until he
-does, no license is granted. Do not add one without his decision.
+Status: 0.1.0, work in progress on branch `work/mysql-package`. CI:
+[Actions](https://github.com/Okkama-lang/okkama-mysql/actions/workflows/ci.yml). Read
+[What CI can and cannot check](#what-ci-can-and-cannot-check) first. Building the native library
+needs the unpublished Rust SDK, so CI cannot run those jobs yet.
+
+## Requirements and compatibility
+
+| Component | Version | Notes |
+|---|---|---|
+| Okkama / Blade | 0.7.2 (release archives) | Native extensions need ABI 1, which loads on Unix only. Tested on macOS arm64 and Linux x86_64. |
+| Native ABI | 1 (`OKKAMA_EXT_ABI`) | Matched exactly by the host. |
+| Okkama Rust SDK | `okkama-ext` 0.1.0, revision d208221d1 (#1238) | **Not published** yet (no crates.io release, not in a public repository). See [Installation](#installation). |
+| Rust | 1.97 or newer, edition 2024 | Blade runs `cargo build --release --locked`. |
+| MySQL server | 8.4 LTS (tested 8.4.13) | `caching_sha2_password` and `mysql_native_password`. |
+| MariaDB server | 11.4 (tested 11.4.14) | The same test suites pass. |
+| Client | mysql_async 0.37.1, rustls 0.23 with ring | No OpenSSL. TLS 1.2 and 1.3. |
+
+## Installation
+
+The SDK is not on crates.io yet. The package's `native/Cargo.toml` asks for it as it will be
+published (`okkama-ext = "0.1.0"`) and ships no SDK code. Until it is published, the
+*application* tells Cargo where an SDK copy is. Steps from a clean checkout:
+
+1. Install Okkama 0.7.2 from the [release page](https://github.com/Okkama-lang/okkama/releases/tag/v0.7.2).
+   Check the `.sha256`, then run `./install.sh --prefix DIR` and put `DIR/bin` on `PATH`.
+2. Get an SDK copy: the three crates `okkama-ext`, `okkama-ext-macros` and `okkama-ext-abi` of
+   Okkama's `okkama-rs/crates` at the SDK revision, for example with
+   `git archive d208221d1 okkama-rs/crates/okkama-ext okkama-rs/crates/okkama-ext-macros okkama-rs/crates/okkama-ext-abi`.
+   Inside a full Okkama checkout they inherit workspace settings. In a standalone copy, give each
+   `Cargo.toml` explicit `edition = "2024"`, `rust-version = "1.97"` and `license = "GPL-3.0-only"`.
+3. In your project, depend on this package with a pinned version, allow its native code, and
+   point Cargo at the SDK:
+
+   ```toml
+   # blade.toml
+   [dependencies]
+   mysql = { path = "../okkama-mysql", version = "0.1.0" }   # or a git URL once tagged
+
+   [native]
+   allow = ["mysql"]
+   ```
+
+   ```toml
+   # .cargo/config.toml in the project root (keep it out of version control)
+   [patch.crates-io]
+   okkama-ext = { path = "/ABSOLUTE/PATH/TO/SDK/okkama-ext" }
+   ```
+
+4. `blade sync` copies the package into `pkg/mysql`, records it in `blade.lock` and runs no
+   Cargo. `blade build` builds the library into `target/native/mysql` (about 40 s the first
+   time) and the program. `blade run` passes the library to `okkama exec --ext`.
+
+`scripts/consumer-smoke.sh` does all of this in a fresh directory, from `git archive HEAD`.
+
+## Quickstart
+
+This program uses TLS with certificate verification, a parameterized query and a transaction.
+It reads `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD` and `MYSQL_CA` (a PEM file of
+trusted roots). CI extracts it from this README and runs it against the test server. It prints
+`Ada has a balance` and `total 350.5001`.
+
+<!-- example: quickstart -->
+```okkama
+module app;
+
+import "pkg/mysql/src/mysql" take MysqlDatabase, MysqlCredentials, MysqlTls, MysqlOptions,
+    MysqlDecimalText;
+import "db/value" take DbInteger, DbDecimal;
+import "db/error" take DbFailure;
+import "db/transaction" take TransactionOptions;
+import "crypto/secret" take SecretBytes;
+import "math/decimal" take Decimal;
+import "os/environment" take Environment;
+import "io/stdout" take Stdout;
+
+async main() is int {
+    let env = Environment();
+    // TLS that verifies the server's chain against MYSQL_CA and its host name.
+    let database = MysqlDatabase(
+        host: env.maybe("MYSQL_HOST").text() else "127.0.0.1",
+        port: env.maybe("MYSQL_PORT").int() else 3306,
+        credentials: MysqlCredentials(
+            user: env.text("MYSQL_USER"),
+            password: SecretBytes(env.text("MYSQL_PASSWORD"))
+        ),
+        tls: MysqlTls(authority: env.text("MYSQL_CA")),
+        options: MysqlOptions("okkama_test")
+    );
+    let db = await database.connection();
+    defer db.close();
+
+    // A parameterized query: values are bound, never pasted into SQL.
+    let ada = await db.query("SELECT name, balance FROM people WHERE id = ?", DbInteger(1)).one();
+    Stdout().writeln(ada.text("name") + " has a balance");
+
+    // A transaction: both updates or neither.
+    let transfer = await db.transaction(TransactionOptions());
+    try {
+        let amount = DbDecimal(Decimal("0.5"));
+        await transfer.execution(
+            "UPDATE people SET balance = balance - ? WHERE id = ?",
+            amount,
+            DbInteger(1)
+        );
+        await transfer.execution(
+            "UPDATE people SET balance = balance + ? WHERE id = ?",
+            amount,
+            DbInteger(2)
+        );
+        await transfer.commit();
+    }
+    catch failure is DbFailure {
+        await transfer.rollback();
+        throw;
+    }
+    let total = await db.query("SELECT SUM(balance) AS total FROM people").one();
+    Stdout().writeln("total " + MysqlDecimalText(total.decimal("total")).string());
+    0;
+}
+```
+
+Pooling, prepared statements and a deadline (prints `Grace`, then `timed out`):
+
+<!-- example: pool -->
+```okkama
+module app;
+
+import "pkg/mysql/src/mysql" take MysqlDatabase, MysqlCredentials, MysqlTls, MysqlOptions,
+    MysqlAcquiring, MysqlHealth;
+import "db/pool" take DbPreparedPool, PoolOptions;
+import "db/statement" take Execution;
+import "db/value" take DbInteger;
+import "crypto/secret" take SecretBytes;
+import "async/timeout" take Within, TimedOut;
+import "time/clock" take SystemClock;
+import "time/duration" take Duration;
+import "os/environment" take Environment;
+import "io/stdout" take Stdout;
+
+async main() is int {
+    let env = Environment();
+    let database = MysqlDatabase(
+        host: env.maybe("MYSQL_HOST").text() else "127.0.0.1",
+        port: env.maybe("MYSQL_PORT").int() else 3306,
+        credentials: MysqlCredentials(
+            user: env.text("MYSQL_USER"),
+            password: SecretBytes(env.text("MYSQL_PASSWORD"))
+        ),
+        tls: MysqlTls(authority: env.text("MYSQL_CA")),
+        options: MysqlOptions("okkama_test")
+    );
+    // Okkama's pool owns the connections; the driver keeps no pool of its own.
+    let pool = DbPreparedPool(
+        origin: MysqlAcquiring(database),
+        options: PoolOptions(
+            minimum: 0,
+            maximum: 8,
+            idle_timeout: Duration(seconds: (5 * 60).rat()),
+            lifetime: Duration(seconds: (30 * 60).rat()),
+            acquisition_timeout: Duration(seconds: 5.rat())
+        ),
+        clock: SystemClock(),
+        health: MysqlHealth()
+    );
+    defer pool.close();
+    let db = await pool.connection();
+    defer db.close();
+
+    // A prepared statement, run with its own values.
+    let lookup = await db.prepared("SELECT name FROM people WHERE id = ?");
+    let rows = await lookup.rows(DbInteger(2));
+    Stdout().writeln((await rows.row()).text("name"));
+    rows.close();
+
+    // A deadline: the caller is released, and KILL QUERY stops the statement.
+    let slow is Within<Execution> = Within(
+        origin: db.execution("SELECT SLEEP(5)"),
+        limit: Duration(seconds: 1 / 2),
+        clock: SystemClock()
+    );
+    let outcome = try {
+        await slow.outcome();
+        "finished";
+    }
+    catch failure is TimedOut {
+        "timed out";
+    };
+    Stdout().writeln(outcome);
+    0;
+}
+```
+
+## API
+
+| Object | Does | What it is |
+|---|---|---|
+| `MysqlDatabase(host, port, credentials, tls, options)` | | A server. `connection()` opens a `MysqlConnection`. |
+| `MysqlCredentials(user)`, `(user, password is SecretBytes)` | | Who connects. |
+| `MysqlTls()`, `(authority)`, `(mode, authority)`, `(mode, authority, certificate, key)` | | `MysqlTlsMode.verify_identity` (default: chain and host name), `verify_ca` (chain only) or `disabled`. `authority` is a PEM file of trusted roots; `""` means the bundled Mozilla roots. A client certificate and key are optional. |
+| `MysqlOptions(database)`, `(database, connect_timeout, statement_timeout, interrupt_grace, close_timeout, batch, statement_cache)` | | The defaults are 10 s, no statement limit, 2 s, 2 s, 256 rows and 64 statements. |
+| `MysqlConnection` | `DbConnection`, `DbExecuting`, `DbPreparing`, `DbPreparedOpening`, `Closing` | Adds `outcome()` (affected rows, `inserted_id()`, warnings), `reader()`, `begun()`, `statement()`, `alive()`, `server_version()`, `thread_id()`, `interrupts()` and `in_transaction()`. |
+| `MysqlTransaction` | `Transaction`, `DbExecuting`, `DbPreparing` | Becomes `TransactionEnded` after commit or rollback. One left open is rolled back before the connection's next operation. |
+| `MysqlPrepared` | `PreparedStatement` | A server-side statement (`COM_STMT_PREPARE`). Adds `parameters()` and `outcome()`. |
+| `MysqlRows` | `RowReading`, `Closing` | Streams rows in batches. `details()` gives `MysqlColumn`s. |
+| `MysqlConnector` | `DbConnecting` | For `DbPool`. |
+| `MysqlAcquiring` | `DbAcquiring` | For `DbPreparedPool`, with preparation and preparing transactions. |
+| `MysqlHealth` | `DbChecking` | A pool health check (`DO 1`). |
+| `MysqlDecimalText(decimal)` | | A decimal in plain notation (`350.5001`, never `3.505001e2`). |
+
+Placeholders are `?`. A statement *with* values is prepared once per connection (LRU of
+`statement_cache`) and runs through the binary protocol, so values never become SQL text. A
+statement *without* values runs through the text protocol, which accepts any statement; `?` is
+not a placeholder there.
+
+## Types
+
+| MySQL | Read as | Bound from |
+|---|---|---|
+| `TINYINT` … `BIGINT`, signed and unsigned, `BOOL` | `DbInteger`, exact up to `BIGINT UNSIGNED` 18446744073709551615 | `DbInteger` (exact; beyond 64 bits sent as decimal text), `DbBoolean` (1/0) |
+| `BIT(n)` | `DbInteger` (the bits as an unsigned number) | `DbInteger` |
+| `YEAR` | `DbInteger` | `DbInteger` |
+| `DECIMAL(p,s)` | `DbDecimal`, exact (tested with `DECIMAL(65,30)`) | `DbDecimal` (plain decimal text, converted exactly by the server) |
+| `FLOAT`, `DOUBLE` | `DbFloating` (`FLOAT` gives the same shortest decimal through both protocols) | `DbFloating` (binary64) |
+| `CHAR`, `VARCHAR`, `TEXT`, `ENUM`, `SET`, `JSON` | `DbText` | `DbText` |
+| `BINARY`, `VARBINARY`, `BLOB`, `GEOMETRY`, `VECTOR` | `DbBytes` | `DbBytes` |
+| `DATE`, `TIME`, `DATETIME`, `TIMESTAMP` | `DbText` in MySQL's format, with the column's fractional digits: `2024-02-29`, `-838:59:59.000000`, `9999-12-31 23:59:59.999999` | `DbText` in the same format |
+| `NULL` (any column) | `DbNull`. `Row.maybe(name)` gives none. | `DbNull()`, or any `DbX(Maybe.none)` |
+
+`Column.declaration()` is the SQL type, for example `bigint unsigned`, `decimal(20,4)` or `varchar`.
+`MysqlRows.details()` adds the original name, table and schema, the protocol type code, flags,
+collation, decimals and length. Std's `Row.int(name)` reads a 64-bit signed `int`. Use
+`Row.integer(name)` for `BIGINT UNSIGNED` values above 2^63 − 1.
+
+## Errors
+
+Every failure is std's `DbFailure.detailed(kind, operation, code, message)`:
+
+- `code` is the server's SQLSTATE (`23000`, `42000`, `42S02`, …) or a driver code: `MYSQL_TLS_CERTIFICATE`,
+  `MYSQL_TLS_REFUSED`, `MYSQL_TLS`, `MYSQL_IO`, `MYSQL_CLOSED`, `MYSQL_LOST`, `MYSQL_TIMEOUT`, `MYSQL_CANCELLED`,
+  `MYSQL_PARAMETER_COUNT`, `MYSQL_VALUE`, `MYSQL_DEFERRABLE`, `MYSQL_AUTH_PLUGIN` and others.
+- `kind` is the portable class. Constraint errors are 1062, 1451 and the other `23xxx` codes;
+  syntax errors are 1064, 1146 and 1054; permission errors are 1044, 1045, 1142 and 1792.
+  Deadlock is 1213, busy is 1205 (lock wait timeout), cancelled is 1317, timeout is 3024 or a
+  client deadline, and resource is 1040 and 1203.
+- `message` is written by the driver and names the MySQL error number
+  (`MySQL rejected the operation (error 1062: duplicate key)`). The server's own text is never
+  forwarded, because MySQL quotes values in it.
+
+A closed connection, statement or reader throws `DbClosed`, and a busy connection throws `DbBusy`.
+A broken connection during `COMMIT` throws `IndeterminateCommit`, and `deferrable` throws
+`DbFailure` (unsupported).
+
+## Cancellation, timeouts and close
+
+There are two separate things here, and the package provides both:
+
+- **Local cancellation.** The Okkama task stops waiting. Each operation runs on the native side.
+  Okkama waits for it in 50 ms slices, so a cancelled task, a `Within`/`Before` deadline or a
+  scope exit releases the caller within about one slice. The tests measure the time from the
+  call to the release: about 350 ms for a 300 ms deadline.
+- **Server-side cancellation.** The statement stops executing. On cancellation, on
+  `statement_timeout` or on `close()`, the driver sends `KILL QUERY <connection id>` on a
+  short-lived second connection, with the same credentials and TLS. It then keeps reading the
+  answer for `interrupt_grace`. When the statement stops in time, the connection stays usable.
+  When it does not, or the side connection cannot be opened, the connection is dropped. The
+  tests read `information_schema.PROCESSLIST` to check that the statement is gone, within
+  about 60 ms.
+
+A row reader closed early drops the rest of the answer in the background. After 200 ms of
+draining, it sends `KILL QUERY` the same way. `close()` interrupts running work, sends QUIT and
+is bounded by `interrupt_grace + close_timeout`; `settled()` waits for it. A connection that
+was never closed is closed when it is destroyed.
+
+## Pooling
+
+Okkama's `DbPool` and `DbPreparedPool` are the only pool owners. The driver hands them single
+connections (`MysqlConnector`, `MysqlAcquiring`), and mysql_async's own pool is unused. The
+std pool does overload handling (`acquisition_timeout`), replacement of broken connections,
+idle and lifetime limits, and health checks (`MysqlHealth`). A pooled lease is a portable
+`DbConnection`, so MySQL-only methods are out of reach there: for the insert id, run
+`SELECT LAST_INSERT_ID()` on the same lease.
+
+## Correspondence with Okkama's PostgreSQL driver (std 0.7.2)
+
+| PostgreSQL in std (`db/postgres`) | This package | Difference and why |
+|---|---|---|
+| `PostgresDatabase(transport, credentials, options, entropy)`; `(url)`, `(url, password)` | `MysqlDatabase(host, port, credentials, tls, options)` | No URL form yet. TCP only (no Unix socket). No entropy argument: the client does its own randomness for authentication. |
+| `PostgresCredentials(user[, password])` | `MysqlCredentials(user[, password])` | Same shape. The password must be UTF-8. |
+| `PostgresOptions(database, application, md5, cleartext, batch)` | `MysqlOptions(database, connect_timeout, statement_timeout, interrupt_grace, close_timeout, batch, statement_cache)` | MySQL negotiates its own plugins (caching_sha2, native). Cleartext passwords are always refused. Timeouts live here because the driver enforces them. |
+| `PostgresTcp`, `PostgresTls(endpoint, CertificateIdentity, TlsClientPolicy)` | `MysqlTls(mode, authority, certificate, key)` | TLS runs inside the native library (rustls), not through Okkama's `net/tls`, so it takes a PEM file or the bundled Mozilla roots instead of `SystemTrustStore`. It adds `verify_ca` and client certificates. There is no silent plaintext fallback in either driver. |
+| `PostgresConnector` (`DbConnecting`), `PostgresAcquiring` (`DbAcquiring`) | `MysqlConnector`, `MysqlAcquiring` | Same. `DbAcquisition` carries connection, preparation and transactions. |
+| `PostgresConnection` (`DbConnection`, `DbExecuting`, `DbPreparing`, `DbPreparedOpening`, `Closing`) | `MysqlConnection` (same roles) | Plus `outcome`, `reader`, `begun`, `statement`, `alive`, `thread_id`, `interrupts`, `in_transaction`. |
+| `PgTransaction` | `MysqlTransaction` | MySQL has no `DEFERRABLE`: refused as unsupported. Isolation goes through `SET TRANSACTION` before `START TRANSACTION READ ONLY/WRITE`. |
+| `PgPrepared` | `MysqlPrepared` | Server-side statement with binary parameters. |
+| `PgRows` | `MysqlRows` | Batches of `batch` rows from a background reader, with TCP backpressure. |
+| `$1 … $n` placeholders, untyped text parameters | `?` placeholders, typed binary parameters | MySQL's own syntax. Values are typed by the client, so no `::int8` casts are needed. |
+| Results in text format, decoded by type OID | Text and binary protocol, decoded by column type | Both protocols give the same cells (tested). Temporal values are `DbText` in both drivers. |
+| `Column.declaration()` = `int4`, `text`, `oid:<n>` | `bigint unsigned`, `decimal(20,4)`, `varchar` | MySQL type names. `details()` gives the rest. |
+| SQLSTATE in `code`, `PG_*` driver codes | SQLSTATE in `code`, `MYSQL_*` driver codes | MySQL reuses SQLSTATEs widely (`42000`, `HY000`), so the kind is chosen by error number first and SQLSTATE class second. |
+| `CancelRequest` on a second connection when a reader closes early | `KILL QUERY` on a second connection on cancellation, statement timeout, close and early reader close | MySQL's equivalent. |
+| No driver statement timeout | `statement_timeout` (client deadline and `KILL QUERY`) | `max_execution_time` would cover only `SELECT`. |
+| Insert ids through `RETURNING` | `MysqlOutcome.inserted_id()` (from the OK packet) | MySQL has no `RETURNING` (MariaDB does). |
+| No health check object | `MysqlHealth` (`DbChecking`) | For `DbPool(..., health)`. |
+| Pure Okkama over `net/tcp` | Native extension over mysql_async with its own 2-thread Tokio runtime | Allowed by the brief: a thin adapter over an existing client, not a new protocol implementation. |
+
+## Limitations
+
+- **SDK not published.** Building needs an SDK copy and a `[patch.crates-io]` entry (see
+  [Installation](#installation)), and hosted CI cannot build the native library (below). The
+  package's `Cargo.lock` records the SDK as a path dependency. When the SDK is published, the
+  patch goes away and the lock gets regenerated.
+- **No prebuilt libraries.** ABI 1 has no binary distribution, so every application builds the
+  library with Rust.
+- **Temporal values are text.** There is no conversion to Okkama time types and no time zone
+  handling: `TIMESTAMP` shows in the session time zone.
+- **One result set.** For `CALL` with several result sets, the first is read and the rest are
+  dropped. There are no multi-statement strings, no `LOAD DATA LOCAL INFILE`, no compression,
+  no Unix sockets and no named pipes.
+- **Bytes travel as strings.** In a non-binary context (`SELECT ?`), bytes bound with
+  `DbBytes` come back as a text column, and invalid UTF-8 there is `MYSQL_VALUE`. Use binary
+  columns or `CAST(? AS BINARY)`.
+- **Cancellation is cooperative.** It takes at most one 50 ms slice locally, and a long
+  statement costs about 20 small native calls a second. Server-side stopping is best effort,
+  bounded by `interrupt_grace`, after which the connection is dropped. #1257 asks the SDK to
+  expose the host's cancellation flag, which would remove the slices.
+- **Row reading.** While a `MysqlRows` is open, its connection is `DbBusy`. `Row.int` stops at
+  64 bits (see [Types](#types)).
+- **macOS release builds** keep line tables (`debug = "line-tables-only"`), because the Xcode 27
+  linker writes a dylib that dyld refuses when the library has no debug info. Line tables avoid
+  it.
+- **Unix only**, as ABI 1.
+
+## Tests
+
+| What | Command | Needs |
+|---|---|---|
+| Test server (MySQL 8.4 or MariaDB 11.4, TLS, test data) | `scripts/mysql-up.sh` (`MYSQL_IMAGE=mariadb:11.4 MYSQL_PORT=33062 MYSQL_CONTAINER=okkama-mariadb-test` for MariaDB); `scripts/mysql-down.sh [--remove]` | Docker |
+| Rust unit tests | `cargo test --locked --manifest-path core/Cargo.toml --lib` | Rust |
+| Rust integration tests: TLS, all types through both protocols, parameters, transactions, errors, timeout, cancellation with a server-side check, bounded close, cursors, prepared statements, concurrency | `cargo test --locked --manifest-path core/Cargo.toml --test live` (with `MYSQL_TEST_REQUIRED=1`, a missing server fails) | the test server |
+| Okkama module tests | `okkama run -t src/mysql.ok` | Okkama 0.7.2 |
+| Okkama end-to-end through the native library: 14 checks, including the std pool (overload and recovery) and concurrent tasks | `okkama run --ext native/target/release/libokkama_mysql.{dylib,so} tests/live.ok` | SDK copy, the test server |
+| Independent Blade project (`blade sync/build/run`) running the README examples | `scripts/readme-examples.sh` and then `scripts/consumer-smoke.sh .test/readme/quickstart.ok tests/readme/quickstart.out` | SDK copy (`OKKAMA_EXT_PATCH`), the test server |
+
+The test settings are `MYSQL_TEST_HOST`, `MYSQL_TEST_PORT` (33061), `MYSQL_TEST_PASSWORD` and
+`MYSQL_TEST_CERTS`. Their defaults are test-only placeholders for a throwaway container.
+
+### What CI can and cannot check
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pull requests with
+`contents: read` permissions:
+
+- **okkama**: released Okkama 0.7.2 (sha256 checked). It runs `okkama fmt --check`, `okkama lint`
+  and `okkama check` on the modules, tests and README examples, plus the module tests.
+- **core**: rustfmt, clippy `-D warnings`, `cargo build --locked`, unit tests, and integration
+  tests against a real MySQL 8.4 server with TLS and test data. A missing server fails the job.
+- **native-and-smoke**: syncs and compiles an independent Blade project made from the README
+  examples. It then **fails on purpose with `BLOCKED`**, because the native library cannot be
+  built without a public SDK. Its end-to-end tests and the Blade build and run never show as
+  green. Once the SDK is reachable, set the repository variable `OKKAMA_EXT_PATCH` to
+  `git=URL,rev=REV` and the same job builds and runs everything.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `src/mysql.ok` | The public Okkama module `mysql`. |
+| `src/native.ok` | `mysql/native`: the native declarations (`okkama ext declare`, documented). |
+| `native/` | The cdylib: SDK glue only (`native/src/lib.rs`). |
+| `core/` | The adapter over mysql_async: sessions, operations, values, failures. It does not use the SDK. |
+| `tests/` | `live.ok`, test SQL, expected README output. |
+| `scripts/` | The test server, test certificates, the consumer smoke and README extraction. |
+| `docs/design.md` | Client choice, threading and cancellation design. |
+
+## License
+
+The owner has not chosen a license for this repository yet, so none is granted. The SDK it
+builds against is GPL-3.0-only. Applications that distribute the built library need a license
+compatible with that.

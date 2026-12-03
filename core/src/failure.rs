@@ -157,12 +157,9 @@ impl Failure {
                 "MYSQL_PARAMETER_LIMIT",
                 format!("{supplied} parameters exceed the protocol limit of 65535"),
             ),
-            DriverError::NoClientSslFlagFromServer => Self::new(
-                Kind::Connection,
-                operation,
-                "MYSQL_TLS_REFUSED",
-                "the MySQL server does not offer TLS",
-            ),
+            DriverError::NoClientSslFlagFromServer => {
+                Self::new(Kind::Connection, operation, "MYSQL_TLS_REFUSED", "the MySQL server does not offer TLS")
+            }
             DriverError::UnknownAuthPlugin { .. } | DriverError::MysqlOldPasswordDisabled => Self::new(
                 Kind::Unsupported,
                 operation,
@@ -175,12 +172,9 @@ impl Failure {
                 "MYSQL_CLEARTEXT_REFUSED",
                 "the server asked for a cleartext password, which the driver refuses",
             ),
-            DriverError::LocalInfile(_) => Self::new(
-                Kind::Unsupported,
-                operation,
-                "MYSQL_LOCAL_INFILE",
-                "LOAD DATA LOCAL INFILE is not supported",
-            ),
+            DriverError::LocalInfile(_) => {
+                Self::new(Kind::Unsupported, operation, "MYSQL_LOCAL_INFILE", "LOAD DATA LOCAL INFILE is not supported")
+            }
             DriverError::PacketTooLarge => {
                 Self::new(Kind::Resource, operation, "MYSQL_PACKET_TOO_LARGE", "a packet exceeds max_allowed_packet")
             }
@@ -190,10 +184,12 @@ impl Failure {
 
     /// Whether the connection can no longer be trusted after this failure.
     pub fn breaks_connection(&self) -> bool {
-        self.connection_lost || matches!(
-            self.code.as_str(),
-            "MYSQL_IO" | "MYSQL_CLOSED" | "MYSQL_TLS" | "MYSQL_TLS_CERTIFICATE" | "MYSQL_DRIVER" | "MYSQL_LOST"
-        ) || matches!(self.number, 1053 | 1152 | 1153 | 1156 | 1159 | 1160 | 1161 | 2006 | 2013 | 4031)
+        self.connection_lost
+            || matches!(
+                self.code.as_str(),
+                "MYSQL_IO" | "MYSQL_CLOSED" | "MYSQL_TLS" | "MYSQL_TLS_CERTIFICATE" | "MYSQL_DRIVER" | "MYSQL_LOST"
+            )
+            || matches!(self.number, 1053 | 1152 | 1153 | 1156 | 1159 | 1160 | 1161 | 2006 | 2013 | 4031)
     }
 }
 

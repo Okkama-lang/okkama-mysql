@@ -70,7 +70,11 @@ impl<T: Send + 'static> Op<T> {
         B: FnOnce(Arc<OpSignal>) -> F,
         F: Future<Output = Result<T, Failure>> + Send + 'static,
     {
-        let shared = Arc::new(Shared { state: Mutex::new(State::Running), ready: Condvar::new(), cancel: Arc::new(Signal::default()) });
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State::Running),
+            ready: Condvar::new(),
+            cancel: Arc::new(Signal::default()),
+        });
         let signal = Arc::new(OpSignal { signal: shared.cancel.clone() });
         let future = body(signal);
         let done = shared.clone();
@@ -85,7 +89,11 @@ impl<T: Send + 'static> Op<T> {
 
     /// An operation that has already finished.
     pub fn ready(result: Result<T, Failure>) -> Self {
-        let shared = Arc::new(Shared { state: Mutex::new(State::Done(result)), ready: Condvar::new(), cancel: Arc::new(Signal::default()) });
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State::Done(result)),
+            ready: Condvar::new(),
+            cancel: Arc::new(Signal::default()),
+        });
         Self { shared }
     }
 

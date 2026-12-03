@@ -117,9 +117,7 @@ impl ColumnInfo {
                 let scale = column.decimals();
                 // column_length counts the digits plus sign and point.
                 let length = column.column_length();
-                let precision = length
-                    .saturating_sub(u32::from(scale > 0))
-                    .saturating_sub(u32::from(!unsigned));
+                let precision = length.saturating_sub(u32::from(scale > 0)).saturating_sub(u32::from(!unsigned));
                 (format!("decimal({precision},{scale})"), Class::Decimal)
             }
             MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => ("date".into(), Class::Date),
@@ -147,7 +145,8 @@ impl ColumnInfo {
             other if binary => (format!("type{}", other as u8), Class::Bytes),
             other => (format!("type{}", other as u8), Class::Text),
         };
-        let declaration = if unsigned && matches!(class, Class::Integer | Class::Decimal | Class::Float32 | Class::Float64)
+        let declaration = if unsigned
+            && matches!(class, Class::Integer | Class::Decimal | Class::Float32 | Class::Float64)
             && kind != MYSQL_TYPE_YEAR
         {
             format!("{base} unsigned")
@@ -211,10 +210,9 @@ impl ColumnInfo {
             (Class::Bytes, Value::Bytes(b)) => Cell::Bytes(b),
             (Class::Date | Class::DateTime | Class::Time, Value::Bytes(b)) => Cell::Temporal(text(b)?),
             (Class::Date, Value::Date(y, m, d, ..)) => Cell::Temporal(format!("{y:04}-{m:02}-{d:02}")),
-            (Class::DateTime, Value::Date(y, mo, d, h, mi, s, us)) => Cell::Temporal(format!(
-                "{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}{}",
-                fraction(us, self.decimals)
-            )),
+            (Class::DateTime, Value::Date(y, mo, d, h, mi, s, us)) => {
+                Cell::Temporal(format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}{}", fraction(us, self.decimals)))
+            }
             (Class::Time, Value::Time(negative, days, h, m, s, us)) => {
                 let hours = u64::from(days) * 24 + u64::from(h);
                 Cell::Temporal(format!(

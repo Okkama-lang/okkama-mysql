@@ -71,7 +71,8 @@ fn select_reads_rows_and_column_metadata() {
         .query("SELECT id, name, age, balance FROM people WHERE id <= ? ORDER BY id".into(), vec![Param::Int(3)], 2)
         .outcome()
         .unwrap();
-    let names: Vec<_> = cursor.columns().iter().map(|c| (c.name.clone(), c.declaration.clone(), c.nullable())).collect();
+    let names: Vec<_> =
+        cursor.columns().iter().map(|c| (c.name.clone(), c.declaration.clone(), c.nullable())).collect();
     assert_eq!(
         names,
         vec![
@@ -176,10 +177,19 @@ fn writes_report_affected_rows_and_insert_ids_and_transactions_end() {
     }
     let session = open(config("okkama"));
     session
-        .execute("CREATE TEMPORARY TABLE notes (id INT AUTO_INCREMENT PRIMARY KEY, body VARCHAR(20) UNIQUE)".into(), vec![])
+        .execute(
+            "CREATE TEMPORARY TABLE notes (id INT AUTO_INCREMENT PRIMARY KEY, body VARCHAR(20) UNIQUE)".into(),
+            vec![],
+        )
         .outcome()
         .unwrap();
-    let first = session.execute("INSERT INTO notes (body) VALUES (?), (?)".into(), vec![Param::Text("a".into()), Param::Text("b".into())]).outcome().unwrap();
+    let first = session
+        .execute(
+            "INSERT INTO notes (body) VALUES (?), (?)".into(),
+            vec![Param::Text("a".into()), Param::Text("b".into())],
+        )
+        .outcome()
+        .unwrap();
     assert_eq!(first.affected, 2);
     assert_eq!(first.last_insert_id, Some(1));
     let update = session.execute("UPDATE notes SET body = CONCAT(body, '!')".into(), vec![]).outcome().unwrap();
@@ -197,7 +207,10 @@ fn writes_report_affected_rows_and_insert_ids_and_transactions_end() {
     session.execute("INSERT INTO notes (body) VALUES ('kept')".into(), vec![]).outcome().unwrap();
     session.finish(true).outcome().unwrap();
     let bodies = rows(&session, "SELECT body FROM notes ORDER BY id", vec![]);
-    assert_eq!(bodies, vec![vec![Cell::Text("a!".into())], vec![Cell::Text("b!".into())], vec![Cell::Text("kept".into())]]);
+    assert_eq!(
+        bodies,
+        vec![vec![Cell::Text("a!".into())], vec![Cell::Text("b!".into())], vec![Cell::Text("kept".into())]]
+    );
 
     // A transaction left behind is rolled back before the next operation.
     session.begin(Isolation::ReadCommitted, false).outcome().unwrap();
@@ -297,7 +310,11 @@ fn cancellation_releases_the_waiter_and_stops_the_server() {
     let running = session.execute("SELECT SLEEP(20)".into(), vec![]);
     std::thread::sleep(Duration::from_millis(300));
     let thread = session.thread_id();
-    let busy = rows(&watcher, "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ? AND INFO LIKE 'SELECT SLEEP%'", vec![Param::UInt(thread.into())]);
+    let busy = rows(
+        &watcher,
+        "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ? AND INFO LIKE 'SELECT SLEEP%'",
+        vec![Param::UInt(thread.into())],
+    );
     assert_eq!(busy, vec![vec![int(1)]]);
     let started = Instant::now();
     running.cancel();
@@ -305,7 +322,11 @@ fn cancellation_releases_the_waiter_and_stops_the_server() {
     let failure = running.take().unwrap().unwrap_err();
     assert_eq!((failure.kind, failure.code.as_str()), (Kind::Cancelled, "MYSQL_CANCELLED"));
     assert!(started.elapsed() < Duration::from_secs(3));
-    let idle = rows(&watcher, "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ? AND INFO LIKE 'SELECT SLEEP%'", vec![Param::UInt(thread.into())]);
+    let idle = rows(
+        &watcher,
+        "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ? AND INFO LIKE 'SELECT SLEEP%'",
+        vec![Param::UInt(thread.into())],
+    );
     assert_eq!(idle, vec![vec![int(0)]], "the server stopped executing");
     assert_eq!(rows(&session, "SELECT 3", vec![]), vec![vec![int(3)]]);
     // Dropping an operation cancels it too.
@@ -340,10 +361,9 @@ fn an_open_cursor_makes_the_connection_busy_and_early_close_recovers() {
         return;
     }
     let session = open(config("okkama"));
-    session.execute("SET SESSION cte_max_recursion_depth = 200000".into(), vec![]).outcome().unwrap();
     let cursor = session
         .query(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000) SELECT i, REPEAT('x', 100) FROM n".into(),
+            format!("SELECT a.n + 10 * b.n + 100 * c.n + 1000 * d.n + 10000 * e.n, REPEAT('x', 100) FROM (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) a, (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) b, (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) c, (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) d, (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) e"),
             vec![],
             256,
         )
