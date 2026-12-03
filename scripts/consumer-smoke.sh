@@ -20,6 +20,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MAIN="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 EXPECTED="${2:-}"
+if [[ -n "$EXPECTED" ]]; then EXPECTED="$(cd "$(dirname "$EXPECTED")" && pwd)/$(basename "$EXPECTED")"; fi
 if [[ -n "${OKKAMA_BIN:-}" ]]; then export PATH="$OKKAMA_BIN:$PATH"; fi
 WORK="${SMOKE_DIR:-$(mktemp -d)}"
 rm -rf "$WORK/okkama-mysql-0.1.0" "$WORK/app"
