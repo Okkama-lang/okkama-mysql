@@ -288,6 +288,11 @@ table fails with 1317 when killed and is reported as `MYSQL_TIMEOUT` or `MYSQL_C
 interrupted `COMMIT` or `ROLLBACK` without an answer leaves the transaction's state unknown, so
 the connection is dropped.
 
+A `row()` cancelled while it fetches (a `Within` or `Before` limit, a task cancel) closes its
+`MysqlRows`: the fetch may already have taken the next batch, which the cancellation discards.
+The next `row()` throws `DbClosed` instead of going on after the missing rows. Open a new reader
+to read again.
+
 A row reader closed early drops the rest of the answer in the background. After 200 ms of
 draining, it sends `KILL QUERY` the same way. `close()` interrupts running work, sends QUIT and
 is bounded by `interrupt_grace + close_timeout`; `settled()` waits for it. A connection that

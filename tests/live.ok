@@ -16,7 +16,7 @@ import "db/value" take DbInteger, DbText, DbBytes, DbDecimal, DbFloating, DbBool
 import "db/error" take DbFailure, DbFailureKind, DbOperation, DbBusy, DbClosed, TransactionEnded;
 import "db/transaction" take TransactionOptions, Isolation;
 import "db/statement" take Statement, Execution;
-import "db/row" take RowsEnded;
+import "db/row" take Row, RowsEnded;
 import "db/query" take NoRows, TooManyRows, QueryLimitExceeded;
 import "db/pool" take DbPool, DbPreparedPool, PoolOptions;
 import "math/decimal" take Decimal;
@@ -366,6 +366,46 @@ async main() is int {
         "cancellation: released in " + released.string() + " ms, server stopped within " +
             stopped.millis().string() + " ms (KILL QUERY), connection reusable"
     );
+
+    // A row() cancelled while it fetches closes the reader: the next row()
+    // throws DbClosed instead of going on after rows the fetch took.
+    // The first batch (256 rows) comes at once, the next one slowly. Rows of
+    // 1 KB fill the server's network buffer, so the fast ones are sent early.
+    let slow_reader = await sleeper.reader(
+        Statement(
+            "WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 340) " +
+                "SELECT n, REPEAT('x', 1000) AS pad, IF(n > 300, SLEEP(1), 0) AS s FROM seq"
+        )
+    );
+    for 0..256 -> _ {
+        await slow_reader.row();
+    }
+    let fetching is Within<Row> = Within(
+        origin: slow_reader.row(),
+        limit: Duration(seconds: 3 / 10),
+        clock: clock
+    );
+    let fetch_timed_out = try {
+        await fetching.outcome();
+        false;
+    }
+    catch failure is TimedOut {
+        true;
+    };
+    confirm fetch_timed_out && slow_reader.closed();
+    let after_cancel = try {
+        await slow_reader.row();
+        "row";
+    }
+    catch failure is DbClosed {
+        "closed";
+    }
+    catch failure is RowsEnded {
+        "ended";
+    };
+    confirm after_cancel == "closed";
+    confirm (await sleeper.query("SELECT 9 AS n").one()).int("n") == 9;
+    report.ok("cancelled row(): reader closed, next row() is DbClosed, connection reusable");
 
     // The statement timeout option.
     let bounded = await settings.database(

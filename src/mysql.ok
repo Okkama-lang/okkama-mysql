@@ -927,7 +927,9 @@ object MysqlRows does RowReading, Closing {
         }
     }
 
-    // The next row; RowsEnded at the end.
+    // The next row; RowsEnded at the end. A row() cancelled while it fetches
+    // closes the reader, because a batch the fetch already took would be lost
+    // with it: the next row() throws DbClosed instead of skipping rows.
     async row() is Row {
         confirm !self.closed() else throw DbClosed.closed;
         confirm busy.compare_and_replace(false, true) else throw DbBusy.busy;
@@ -936,7 +938,13 @@ object MysqlRows does RowReading, Closing {
             confirm !wire.cursor_ended(cursor) else throw RowsEnded.ended;
             confirm !self.closed() else throw DbClosed.closed;
             let work = MysqlWork(wire.fetch(cursor));
-            await work.done();
+            try {
+                await work.done();
+            }
+            catch failure is Cancelled {
+                wire.cursor_close(cursor);
+                throw;
+            }
             let batch = MysqlBatch(state: wire.take_batch(work.state()));
             buffered.replace(batch.rows(described));
             next_row.replace(0);
