@@ -46,6 +46,28 @@ certificate.
 The Rust core's unit and integration tests also run natively on x86_64 in hosted CI
 (ubuntu-24.04, MySQL 8.4 with TLS).
 
+## SDK packed locally (2026-12-05, mechanics only)
+
+`scripts/sdk-candidate.sh` was run on the SDK crates of Okkama d208221d1 (`git archive` of
+`okkama-rs/Cargo.toml` and the three `okkama-ext*` crates, the same paths the CI job checks out
+sparsely). These runs check the packing and the source replacement, not Linux x86_64 (issue #4
+stays open until the native CI job passes on an x86_64 runner).
+
+| Check | macOS arm64 (host) | Linux arm64 (Docker `rust:1.97-bookworm`, native) |
+|---|---|---|
+| `cargo package` of the three crates, sha256 of the `.crate` files | `okkama-ext` 908dcc60…, `okkama-ext-abi` eca69733…, `okkama-ext-macros` 22eb9a03… | identical |
+| Directory source: 142 crates.io packages checked against the lock, 3 packed | pass | pass |
+| `cargo build --release --locked --offline` of `native/` against it (lock unchanged) | pass | pass |
+| Independent Blade project, `blade sync` / `blade build` / `blade run` of both README examples (`mysql:8.4.13` by digest), output compared, `--no-native` refuses | pass | not run |
+| `tests/live.ok` through the library Blade built | 15/15 | not run |
+| `okkama ext declare` of that library | matches `src/native.ok` (formatted, without comments) | not run |
+| Without a packed SDK, `consumer-smoke.sh` stops with `BLOCKED` (exit 3) | pass | not run |
+
+The SDK crates at d208221d1 are `publish = false`. Cargo then does not verify a set of
+unpublished crates against each other (it looks for the siblings on crates.io), so the script
+packs them with `--no-verify --exclude-lockfile` and says so in a warning; the consumer build
+compiles them.
+
 ## What the checks cover
 
 - **TLS**:

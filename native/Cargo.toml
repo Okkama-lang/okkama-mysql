@@ -12,8 +12,9 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # The Rust SDK as it will be published (#1238). It is not on crates.io yet:
-# until it is, the consumer points Cargo at an SDK copy with [patch.crates-io]
-# in .cargo/config.toml (see docs/building.md). This package ships no SDK code.
+# until it is, the consumer packs it with scripts/sdk-candidate.sh and replaces
+# crates.io with the result in .cargo/config.toml (README, Installation). This
+# package ships no SDK code.
 okkama-ext = "0.1.0"
 okkama-mysql-core = { path = "../core" }
 
@@ -24,5 +25,5 @@ okkama-mysql-core = { path = "../core" }
 panic = "unwind"
 # With no debug info at all, the macOS linker of Xcode 27 (ld-27106) writes a
 # dylib that dyld refuses ("mis-aligned LINKEDIT string pool"); line tables
-# avoid it. See docs/building.md.
+# avoid it. See README, Limitations.
 debug = "line-tables-only"
