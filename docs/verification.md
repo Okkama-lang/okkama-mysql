@@ -69,6 +69,27 @@ v0.7.3). The runner is x86_64 (`uname -m` checked by the job), no emulation and 
 
 Pushes without a candidate still fail the native job with `BLOCKED`, as designed.
 
+### Repeat on the 0.7.4 SDK candidate (2026-12-05)
+
+CI run [47441319951](https://github.com/Okkama-lang/okkama-mysql/actions/runs/47441319951), commit
+a9a981a of this branch, input `sdk_candidate=26001a65b8249bee5e1c9d9c9fdc0e45c3b507b6` (HEAD of
+Okkama `release/074`). No change to the package was needed.
+
+| | |
+|---|---|
+| Host | Okkama/Blade 0.7.3, `okkama-0.7.3-linux-x86_64.tar.gz` sha256 `e93a96fcbafbd64d27b8c395f6ef08b4f6982c7e247bde56ff6e24586627b612` |
+| Rust | 1.97.1 (8bab26f4f 2026-07-14), host `x86_64-unknown-linux-gnu` |
+| MySQL | `mysql:8.4.13@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5`, amd64 image `sha256:33f341bb4280a492e81e481adfb539cfaf0f47e3874bdf8f28f3fcb8fc13fd9a`, server 8.4.13 |
+| `okkama-ext-0.1.0.crate` | sha256 `6e5abe9548c8346911583b90e2d175b2bfb43321f98b85ebb44a4768d517e689` |
+| `okkama-ext-abi-0.1.0.crate` | sha256 `9f15f238e70e947486d500eab5b3312b13a0b48f4ae51de28fb30bf264817917` |
+| `okkama-ext-macros-0.1.0.crate` | sha256 `255a7b2786ede40b5bb782011e5e81d7fe89983ce6d6be4459c7a68abfb7d688` |
+
+All three crates verified by `cargo package`, both README examples through `blade sync` /
+`blade build` / `blade run` with the expected output, the library's exports match
+`src/native.ok`, `tests/live.ok` 15/15. The same `.crate` checksums came out of packing the
+candidate on macOS arm64. To repeat on the final SDK: run the workflow by hand with
+`sdk_candidate` set to the final commit and compare these values.
+
 ## SDK packed locally (2026-12-05, mechanics only)
 
 `scripts/sdk-candidate.sh` was run on the SDK crates of Okkama d208221d1 (`git archive` of
