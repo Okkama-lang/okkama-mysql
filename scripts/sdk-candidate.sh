@@ -1,74 +1,80 @@
 #!/usr/bin/env bash
 # Packs an unpublished Okkama Rust SDK (okkama-ext 0.1.0, Okkama-lang/okkama#1238)
-# the way `cargo publish` would, and builds a Cargo directory source that
-# stands in for crates.io: the three packed SDK crates plus every crates.io
-# package of native/Cargo.lock. A consumer points Cargo at it with source
-# replacement in its .cargo/config.toml; native/Cargo.toml keeps asking for
-# `okkama-ext = "0.1.0"`, with no [patch], path or git.
+# with Okkama's own packaging stage (tools/sdk/check.py: git archive of
+# okkama-rs at the commit, `publish = false` lifted in that copy, the file
+# lists checked, `cargo package` of the three crates, verified), so the .crate
+# files are byte for byte the ones a release would publish. Then it builds a
+# Cargo directory source that stands in for crates.io: the three packed SDK
+# crates plus every crates.io package of native/Cargo.lock. A consumer points
+# Cargo at it with source replacement in its .cargo/config.toml;
+# native/Cargo.toml keeps asking for `okkama-ext = "0.1.0"`, with no [patch],
+# path or git.
 #
-#   scripts/sdk-candidate.sh OKKAMA_SOURCE OUT_DIR
+#   scripts/sdk-candidate.sh OKKAMA_CHECKOUT OUT_DIR [EXPECTED_SHA256...]
 #
-# OKKAMA_SOURCE  an Okkama source tree at the SDK candidate. A sparse checkout
-#                is enough: okkama-rs/Cargo.toml (for [workspace.package]) and
-#                okkama-rs/crates/okkama-ext{,-abi,-macros}.
-# OUT_DIR        must not exist. Afterwards it holds
-#                  packages/*.crate  the packed SDK (cargo package, leaves first)
-#                  crates/           the directory source
-#                  config.toml       the source replacement for .cargo/config.toml
+# OKKAMA_CHECKOUT  a git checkout of Okkama with the candidate commit at HEAD.
+#                  Sparse is enough (okkama-rs/ and tools/sdk/), shallow too,
+#                  as long as the commit's okkama-rs blobs are present.
+# OUT_DIR          must not exist. Afterwards it holds
+#                    packages/*.crate  the packed SDK
+#                    crates/           the directory source
+#                    config.toml       the source replacement for .cargo/config.toml
+# EXPECTED_SHA256  optional NAME-VERSION.crate=SHA256 words (or comma separated):
+#                  each packed crate must have that sha256, e.g. the canonical
+#                  values tools/sdk/check.py printed for the same commit.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SOURCE="$(cd "$1" && pwd)"
 OUT="$2"
-CRATES=(okkama-ext-abi okkama-ext-macros okkama-ext)
+CHECK="$SOURCE/tools/sdk/check.py"
 if [[ -e "$OUT" ]]; then
     echo "$OUT exists; give a new directory" >&2
     exit 1
 fi
-mkdir -p "$OUT/stage/crates" "$OUT/packages"
-OUT="$(cd "$OUT" && pwd)"
-STAGE="$OUT/stage"
-
-# The crates inherit edition, rust-version and license from Okkama's workspace.
-# A workspace of just the three crates, with Okkama's [workspace.package], packs
-# them without the rest of the Okkama tree.
-for crate in "${CRATES[@]}"; do
-    if [[ ! -f "$SOURCE/okkama-rs/crates/$crate/Cargo.toml" ]]; then
-        echo "$SOURCE has no okkama-rs/crates/$crate: not an SDK $crate candidate (#1238)" >&2
-        exit 1
-    fi
-    cp -R "$SOURCE/okkama-rs/crates/$crate" "$STAGE/crates/$crate"
-done
-{
-    printf '[workspace]\nresolver = "3"\nmembers = ['
-    printf '"crates/%s", ' "${CRATES[@]}"
-    printf ']\n\n'
-    awk '/^\[/ { inside = ($0 == "[workspace.package]") } inside' "$SOURCE/okkama-rs/Cargo.toml"
-} > "$STAGE/Cargo.toml"
-if ! grep -q '^\[workspace.package\]' "$STAGE/Cargo.toml"; then
-    echo "no [workspace.package] in $SOURCE/okkama-rs/Cargo.toml" >&2
+if [[ ! -f "$CHECK" ]]; then
+    echo "$SOURCE has no tools/sdk/check.py: not an SDK candidate with Okkama's packaging stage (#1238)" >&2
     exit 1
 fi
-# The package's lock fixes the versions of the SDK's own dependencies.
-cp "$ROOT/native/Cargo.lock" "$STAGE/Cargo.lock"
+COMMIT="$(git -C "$SOURCE" rev-parse HEAD)"
+mkdir -p "$OUT/packages"
+OUT="$(cd "$OUT" && pwd)"
 
-echo "== cargo package (${CRATES[*]})"
-packages=()
-for crate in "${CRATES[@]}"; do packages+=(-p "$crate"); done
-# Okkama keeps the SDK crates `publish = false` until it decides to publish
-# them. With that flag Cargo does not verify a set of unpublished crates
-# against each other (it looks for the siblings on crates.io), so the flag is
-# dropped in this temporary copy only, as a release would drop it. Several
-# packages in one call: each is verified by building it from its .crate, with
-# the not yet published siblings taken from the packed ones.
-for manifest in "$STAGE/Cargo.toml" "$STAGE"/crates/*/Cargo.toml; do
-    grep -v -E '^publish[[:space:]]*=[[:space:]]*false[[:space:]]*$' "$manifest" > "$manifest.new" || true
-    mv "$manifest.new" "$manifest"
+echo "== cargo package by tools/sdk/check.py of $COMMIT (packaging stage only)"
+# check.py runs all its stages when loaded; this runs its package() alone,
+# from the file itself, so the method is Okkama's and not a copy of it.
+python3 -I - "$CHECK" "$COMMIT" "$OUT/check" <<'PY'
+import sys
+from pathlib import Path
+
+path, commit, out = sys.argv[1:]
+source = Path(path).read_text(encoding="utf-8")
+body, call, rest = source.rpartition("\nmain()")
+if not call or rest.strip():
+    sys.exit(f"{path} does not end with a main() call; update scripts/sdk-candidate.sh")
+namespace = {"__file__": path, "__name__": "okkama_sdk_check"}
+exec(compile(body, path, "exec"), namespace)
+for crate in namespace["package"](commit, Path(out)):
+    print(f"packed {crate}")
+PY
+cp "$OUT"/check/crates/*.crate "$OUT/packages/"
+rm -rf "$OUT/check"
+echo "== sha256 of the packed SDK"
+(cd "$OUT/packages" && if command -v sha256sum >/dev/null; then sha256sum ./*.crate; else shasum -a 256 ./*.crate; fi)
+shift 2
+for expected in $(printf '%s ' "$@" | tr ',' ' '); do
+    file="${expected%%=*}"
+    want="${expected#*=}"
+    if [[ ! -f "$OUT/packages/$file" ]]; then
+        echo "expected $file, which was not packed" >&2
+        exit 1
+    fi
+    got="$(python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$OUT/packages/$file")"
+    if [[ "$got" != "$want" ]]; then
+        echo "$file: sha256 $got, expected $want" >&2
+        exit 1
+    fi
+    echo "$file: sha256 as expected"
 done
-cargo package --manifest-path "$STAGE/Cargo.toml" --allow-dirty "${packages[@]}"
-for crate in "${CRATES[@]}"; do
-    cp "$STAGE"/target/package/"$crate"-*.crate "$OUT/packages/"
-done
-rm -rf "$STAGE"
 
 echo "== directory source"
 python3 -I "$ROOT/scripts/sdk-directory.py" "$ROOT/native/Cargo.lock" "$OUT/packages" "$OUT/crates"

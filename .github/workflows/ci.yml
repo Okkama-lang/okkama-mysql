@@ -12,6 +12,12 @@ on:
           into a local Cargo source; empty = OKKAMA_SDK_COMMIT below
         required: false
         default: ""
+      sdk_crate_sha256:
+        description: >-
+          Optional expected sha256 of the packed crates, e.g. the ones tools/sdk/check.py
+          printed for the same commit: NAME-VERSION.crate=SHA256, comma separated
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -131,6 +137,7 @@ jobs:
     timeout-minutes: 40
     env:
       SDK_CANDIDATE: ${{ needs.sdk.outputs.candidate }}
+      SDK_CRATE_SHA256: ${{ inputs.sdk_crate_sha256 }}
       OKKAMA_SDK_PUBLISHED: ${{ needs.sdk.outputs.published }}
     steps:
       - uses: actions/checkout@v4
@@ -165,17 +172,15 @@ jobs:
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /okkama-rs/Cargo.toml
-            /okkama-rs/crates/okkama-ext/
-            /okkama-rs/crates/okkama-ext-abi/
-            /okkama-rs/crates/okkama-ext-macros/
-      - name: Pack the SDK candidate (cargo package) into a local Cargo source
+            /okkama-rs/
+            /tools/sdk/
+      - name: Pack the SDK candidate (Okkama's tools/sdk/check.py packaging) into a local Cargo source
         if: env.SDK_CANDIDATE != ''
         run: |
           test "$(git -C .sdk-candidate-source rev-parse HEAD)" = "$SDK_CANDIDATE"
-          scripts/sdk-candidate.sh .sdk-candidate-source "$RUNNER_TEMP/sdk"
+          # With sdk_crate_sha256 set, a packed crate with another sha256 fails the job.
+          scripts/sdk-candidate.sh .sdk-candidate-source "$RUNNER_TEMP/sdk" $SDK_CRATE_SHA256
           rm -rf .sdk-candidate-source
-          sha256sum "$RUNNER_TEMP"/sdk/packages/*.crate
           echo "OKKAMA_SDK_CANDIDATE=$RUNNER_TEMP/sdk" >> "$GITHUB_ENV"
       - name: Start MySQL 8.4 with TLS and test data (pinned image)
         run: |

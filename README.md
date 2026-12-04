@@ -37,13 +37,14 @@ replaces crates.io with a local directory that holds them (Cargo source replacem
 
 1. Install Okkama 0.7.3 from the [release page](https://github.com/Okkama-lang/okkama/releases/tag/v0.7.3).
    Check the `.sha256`, then run `./install.sh --prefix DIR` and put `DIR/bin` on `PATH`.
-2. Pack the SDK: from an Okkama source tree at the SDK revision (a checkout of
-   `Okkama-lang/okkama`; `okkama-rs/Cargo.toml` and the three `okkama-rs/crates/okkama-ext*`
-   directories are enough), run this package's
+2. Pack the SDK: in a git checkout of `Okkama-lang/okkama` with the SDK revision at `HEAD`
+   (shallow and sparse is enough: `okkama-rs/` and `tools/sdk/`), run this package's
    `scripts/sdk-candidate.sh /PATH/TO/okkama /PATH/TO/sdk`. It packs `okkama-ext-abi`,
-   `okkama-ext-macros` and `okkama-ext` with `cargo package` and writes `/PATH/TO/sdk/crates`, a
-   directory with the packed SDK and every crates.io package of `native/Cargo.lock` (checked
-   against the lock's checksums), and `/PATH/TO/sdk/config.toml`.
+   `okkama-ext-macros` and `okkama-ext` with the packaging stage of Okkama's own
+   `tools/sdk/check.py`, so the `.crate` files are the ones a release would publish, and prints
+   their sha256 (extra `NAME-VERSION.crate=SHA256` arguments must match). It writes
+   `/PATH/TO/sdk/crates`, a directory with the packed SDK and every crates.io package of
+   `native/Cargo.lock` (checked against the lock's checksums), and `/PATH/TO/sdk/config.toml`.
 3. In your project, depend on this package with a pinned version, allow its native code, and
    point Cargo at the packed SDK:
 
@@ -399,7 +400,8 @@ The test settings are `MYSQL_TEST_HOST`, `MYSQL_TEST_PORT` (33061), `MYSQL_TEST_
   against MySQL 8.4 with TLS. The SDK comes from a candidate commit of the public Okkama
   repository, set in `OKKAMA_SDK_COMMIT` in the workflow or in the `sdk_candidate` input of a
   manual run: the job sparse-checks out that commit and packs the SDK with
-  `scripts/sdk-candidate.sh`. With no candidate and no SDK on crates.io, the job **fails on
+  `scripts/sdk-candidate.sh`, through Okkama's `tools/sdk/check.py` packaging stage. The
+  `sdk_crate_sha256` input makes the job compare the packed crates with expected sha256 values. With no candidate and no SDK on crates.io, the job **fails on
   purpose with `BLOCKED`**, so the end-to-end tests and the Blade build and run never show as
   green without having run.
 
