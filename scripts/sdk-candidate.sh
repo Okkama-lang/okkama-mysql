@@ -54,21 +54,17 @@ cp "$ROOT/native/Cargo.lock" "$STAGE/Cargo.lock"
 echo "== cargo package (${CRATES[*]})"
 packages=()
 for crate in "${CRATES[@]}"; do packages+=(-p "$crate"); done
-unpublishable="$(cargo metadata --manifest-path "$STAGE/Cargo.toml" --no-deps --format-version 1 \
-    | python3 -I -c 'import json, sys; print(" ".join(p["name"] for p in json.load(sys.stdin)["packages"] if p["publish"] == []))')"
-if [[ -z "$unpublishable" ]]; then
-    # Several packages in one call: each is verified by building it from its
-    # .crate, with the not yet published siblings taken from the packed ones.
-    cargo package --manifest-path "$STAGE/Cargo.toml" --allow-dirty "${packages[@]}"
-else
-    # Cargo verifies a set of unpublished crates only when they may be
-    # published (it builds each against the packed siblings); with
-    # `publish = false` it looks for the siblings on crates.io and fails.
-    # The crates are packed unverified then, unchanged; the consumer's
-    # `cargo build --locked` builds them from the packed .crate files.
-    echo "::warning title=SDK crates are publish = false::$unpublishable: packed without cargo package's verification build (the consumer build compiles them)"
-    cargo package --manifest-path "$STAGE/Cargo.toml" --allow-dirty --no-verify --exclude-lockfile "${packages[@]}"
-fi
+# Okkama keeps the SDK crates `publish = false` until it decides to publish
+# them. With that flag Cargo does not verify a set of unpublished crates
+# against each other (it looks for the siblings on crates.io), so the flag is
+# dropped in this temporary copy only, as a release would drop it. Several
+# packages in one call: each is verified by building it from its .crate, with
+# the not yet published siblings taken from the packed ones.
+for manifest in "$STAGE/Cargo.toml" "$STAGE"/crates/*/Cargo.toml; do
+    grep -v -E '^publish[[:space:]]*=[[:space:]]*false[[:space:]]*$' "$manifest" > "$manifest.new" || true
+    mv "$manifest.new" "$manifest"
+done
+cargo package --manifest-path "$STAGE/Cargo.toml" --allow-dirty "${packages[@]}"
 for crate in "${CRATES[@]}"; do
     cp "$STAGE"/target/package/"$crate"-*.crate "$OUT/packages/"
 done

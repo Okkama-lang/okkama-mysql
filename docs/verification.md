@@ -64,10 +64,11 @@ stays open until the native CI job passes on an x86_64 runner).
 | Without a packed SDK, `consumer-smoke.sh` stops with `BLOCKED` (exit 3) | pass | not run |
 | The same Blade smoke (both examples) and `tests/live.ok` with released Okkama 0.7.3; module fmt/lint/check/tests with 0.7.3 | pass, 15/15 | not run |
 
-The SDK crates at d208221d1 are `publish = false`. Cargo then does not verify a set of
-unpublished crates against each other (it looks for the siblings on crates.io), so the script
-packs them with `--no-verify --exclude-lockfile` and says so in a warning; the consumer build
-compiles them.
+Okkama keeps the SDK crates `publish = false` until it decides to publish them. With that flag
+Cargo does not verify a set of unpublished crates against each other (it looks for the siblings
+on crates.io), so the script drops the flag in its temporary copy of the crates, and
+`cargo package` verifies each crate against the packed siblings. The sha256 values above are
+from an earlier version of the script that packed without verification.
 
 ## What the checks cover
 
