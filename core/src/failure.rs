@@ -82,11 +82,22 @@ pub struct Failure {
     pub number: u16,
     /// Set when the adapter dropped the connection after this failure.
     pub connection_lost: bool,
+    /// Set when the operation had started on the server and was then
+    /// interrupted (cancellation, statement timeout or close).
+    pub interrupted: bool,
 }
 
 impl Failure {
     pub fn new(kind: Kind, operation: Operation, code: &str, message: impl Into<String>) -> Self {
-        Self { kind, operation, code: code.to_owned(), message: message.into(), number: 0, connection_lost: false }
+        Self {
+            kind,
+            operation,
+            code: code.to_owned(),
+            message: message.into(),
+            number: 0,
+            connection_lost: false,
+            interrupted: false,
+        }
     }
 
     /// A server error by number and SQLSTATE.
@@ -98,7 +109,15 @@ impl Failure {
         } else {
             format!("MySQL rejected the operation (error {number}: {what})")
         };
-        Self { kind: server_kind(number, &code), operation, code, message, number, connection_lost: false }
+        Self {
+            kind: server_kind(number, &code),
+            operation,
+            code,
+            message,
+            number,
+            connection_lost: false,
+            interrupted: false,
+        }
     }
 
     /// Any error of mysql_async.

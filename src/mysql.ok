@@ -653,7 +653,10 @@ object MysqlTransaction does Transaction, DbExecuting, DbPreparing {
         await owner.prepared(text);
     }
 
-    // Commits; IndeterminateCommit when the connection broke during COMMIT.
+    // Commits. A COMMIT the server completed succeeds, even after a timeout or
+    // cancellation reached it. IndeterminateCommit when its outcome is not
+    // known: the connection broke, or COMMIT was interrupted without an answer
+    // (the connection is then dropped).
     async commit() is Transaction {
         confirm open.compare_and_replace(true, false) else throw TransactionEnded.ended;
         try {
@@ -661,7 +664,9 @@ object MysqlTransaction does Transaction, DbExecuting, DbPreparing {
             await work.done();
         }
         catch DbFailure.detailed(kind, _, _, _) {
-            if kind == DbFailureKind.connection || kind == DbFailureKind.cancelled {
+            if kind == DbFailureKind.connection
+                || kind == DbFailureKind.cancelled
+                || kind == DbFailureKind.timeout {
                 throw IndeterminateCommit.indeterminate;
             }
             throw;

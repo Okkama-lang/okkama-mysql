@@ -383,7 +383,7 @@ async main() is int {
     ).connection();
     defer bounded.close();
     let slow = try {
-        await bounded.execution("SELECT SLEEP(10)");
+        await bounded.execution("SELECT 1 FROM people WHERE id = 1 AND SLEEP(10)");
         "";
     }
     catch DbFailure.detailed(kind, _, code, _) {
@@ -471,7 +471,7 @@ async main() is int {
 
     // Bounded close.
     let closing = await settings.plain("okkama").connection();
-    let pending = closing.execution("SELECT SLEEP(30)");
+    let pending = closing.execution("SELECT 1 FROM people WHERE id = 1 AND SLEEP(30)");
     let waiter is FutureGroup<int> = FutureGroup();
     let parked = Parker(origin: pending).run();
     waiter.start(parked);

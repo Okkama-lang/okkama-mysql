@@ -249,7 +249,7 @@ Every failure is std's `DbFailure.detailed(kind, operation, code, message)`:
 
 - `code` is the server's SQLSTATE (`23000`, `42000`, `42S02`, …) or a driver code: `MYSQL_TLS_CERTIFICATE`,
   `MYSQL_TLS_REFUSED`, `MYSQL_TLS`, `MYSQL_IO`, `MYSQL_CLOSED`, `MYSQL_LOST`, `MYSQL_TIMEOUT`, `MYSQL_CANCELLED`,
-  `MYSQL_PARAMETER_COUNT`, `MYSQL_VALUE`, `MYSQL_DEFERRABLE`, `MYSQL_AUTH_PLUGIN` and others.
+  `MYSQL_COMMIT_UNKNOWN`, `MYSQL_PARAMETER_COUNT`, `MYSQL_VALUE`, `MYSQL_DEFERRABLE`, `MYSQL_AUTH_PLUGIN` and others.
 - `kind` is the portable class. Constraint errors are 1062, 1451 and the other `23xxx` codes;
   syntax errors are 1064, 1146 and 1054; permission errors are 1044, 1045, 1142 and 1792.
   Deadlock is 1213, busy is 1205 (lock wait timeout), cancelled is 1317, timeout is 3024 or a
@@ -259,8 +259,10 @@ Every failure is std's `DbFailure.detailed(kind, operation, code, message)`:
   forwarded, because MySQL quotes values in it.
 
 A closed connection, statement or reader throws `DbClosed`, and a busy connection throws `DbBusy`.
-A broken connection during `COMMIT` throws `IndeterminateCommit`, and `deferrable` throws
-`DbFailure` (unsupported).
+`COMMIT` throws `IndeterminateCommit` when its outcome is not known: the connection broke, or
+a timeout, cancellation or `close()` interrupted it and it did not answer within
+`interrupt_grace` (the connection is then dropped, so the server rolls back what is still
+open). Do not simply retry after it. `deferrable` throws `DbFailure` (unsupported).
 
 ## Cancellation, timeouts and close
 
@@ -277,6 +279,13 @@ There are two separate things here, and the package provides both:
   When it does not, or the side connection cannot be opened, the connection is dropped. The
   tests read `information_schema.PROCESSLIST` to check that the statement is gone, within
   about 60 ms.
+
+A statement the server completed is reported as completed, even when `statement_timeout` or
+`close()` sent `KILL QUERY` first: its effects are applied. For example, a killed bare
+`SELECT SLEEP(10)` returns 1 without an error in MySQL, so it succeeds; a statement that reads a
+table fails with 1317 when killed and is reported as `MYSQL_TIMEOUT` or `MYSQL_CANCELLED`. An
+interrupted `COMMIT` or `ROLLBACK` without an answer leaves the transaction's state unknown, so
+the connection is dropped.
 
 A row reader closed early drops the rest of the answer in the background. After 200 ms of
 draining, it sends `KILL QUERY` the same way. `close()` interrupts running work, sends QUIT and

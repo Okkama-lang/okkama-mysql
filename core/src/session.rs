@@ -271,7 +271,10 @@ impl Session {
         })
     }
 
-    /// COMMIT (true) or ROLLBACK (false) of the open transaction.
+    /// COMMIT (true) or ROLLBACK (false) of the open transaction. One that
+    /// completed is reported as completed, even when it was interrupted. One
+    /// interrupted without an answer leaves the transaction's state unknown:
+    /// the connection is dropped, and a COMMIT fails with MYSQL_COMMIT_UNKNOWN.
     pub fn finish(self: &Arc<Self>, commit: bool) -> Op<()> {
         let operation = if commit { Operation::Committing } else { Operation::RollingBack };
         if let Err(mut failure) = self.admit() {
@@ -289,7 +292,13 @@ impl Session {
                 })
                 .await;
             session.transaction.store(NO_TRANSACTION, Ordering::SeqCst);
-            result
+            match result {
+                Err(failure) if failure.interrupted => {
+                    guard.take();
+                    Err(unsettled_end(failure, commit))
+                }
+                other => other,
+            }
         })
     }
 
@@ -404,7 +413,7 @@ impl Session {
         W: for<'l> FnOnce(&'l mut Link) -> std::pin::Pin<Box<dyn Future<Output = mysql_async::Result<T>> + Send + 'l>>,
     {
         let link = guard.as_mut().ok_or_else(|| lost(operation))?;
-        let result = self.interruptible(work(link), signal, deadline, operation).await;
+        let result = self.interruptible(work(link), signal, deadline, operation, true).await;
         if let Err(failure) = &result
             && failure.breaks_connection()
         {
@@ -414,13 +423,17 @@ impl Session {
     }
 
     /// Awaits future unless cancelled, timed out or shut down; then KILL QUERY
-    /// and a bounded wait for the statement to stop.
+    /// and a bounded wait for the statement to stop. `whole` says that the
+    /// future is the entire statement, so its success means the statement
+    /// completed (and is reported so, even after KILL QUERY); a row read is
+    /// only a step of a running statement.
     async fn interruptible<T, F, S>(
         &self,
         future: F,
         signal: &S,
         deadline: Option<Instant>,
         operation: Operation,
+        whole: bool,
     ) -> Result<T, Failure>
     where
         F: Future<Output = mysql_async::Result<T>>,
@@ -447,30 +460,7 @@ impl Session {
             result
         })
         .await;
-        let (code, what) = match reason {
-            Kind::Cancelled => ("MYSQL_CANCELLED", "the operation was cancelled"),
-            Kind::Timeout => ("MYSQL_TIMEOUT", "the statement exceeded the statement timeout"),
-            _ => ("closed", "the connection was closed"),
-        };
-        let mut failure = match settled {
-            Ok(Ok(_)) | Ok(Err(mysql_async::Error::Server(_))) => {
-                Failure::new(reason, operation, code, format!("{what}; the server stopped the statement"))
-            }
-            _ => {
-                let mut failure = Failure::new(
-                    reason,
-                    operation,
-                    code,
-                    format!("{what}; the statement did not stop in time, so the connection was dropped"),
-                );
-                failure.connection_lost = true;
-                failure
-            }
-        };
-        if reason == Kind::Connection {
-            failure.connection_lost = true;
-        }
-        Err(failure)
+        after_interrupt(reason, operation, whole, settled.ok())
     }
 
     /// Opens a result set and streams it into a cursor.
@@ -531,8 +521,9 @@ impl Session {
         let link = guard.as_mut().ok_or_else(|| lost(Operation::Executing))?;
         match source {
             Source::Text(sql) => {
-                let result =
-                    self.interruptible(link.conn.query_iter(sql), signal, deadline, Operation::Executing).await?;
+                let result = self
+                    .interruptible(link.conn.query_iter(sql), signal, deadline, Operation::Executing, false)
+                    .await?;
                 self.drain(result, batch, deadline, stop, opened, rows).await
             }
             Source::Adhoc(sql, params) => {
@@ -542,6 +533,7 @@ impl Session {
                         signal,
                         deadline,
                         Operation::Preparing,
+                        true,
                     )
                     .await?;
                 arity(&statement, params.len()).map_err(|error| Failure::from_mysql(&error, Operation::Executing))?;
@@ -552,6 +544,7 @@ impl Session {
                         signal,
                         deadline,
                         Operation::Executing,
+                        false,
                     )
                     .await?;
                 self.drain(result, batch, deadline, stop, opened, rows).await
@@ -565,6 +558,7 @@ impl Session {
                         signal,
                         deadline,
                         Operation::Executing,
+                        false,
                     )
                     .await?;
                 self.drain(result, batch, deadline, stop, opened, rows).await
@@ -593,7 +587,7 @@ impl Session {
         let mut pending: Vec<Vec<Cell>> = Vec::with_capacity(batch);
         loop {
             let step = {
-                let next = self.interruptible(result.next(), &NeverOp, deadline, Operation::Fetching);
+                let next = self.interruptible(result.next(), &NeverOp, deadline, Operation::Fetching, false);
                 tokio::select! {
                     row = next => Step::Row(row),
                     _ = stop.wait() => Step::Stop,
@@ -623,7 +617,7 @@ impl Session {
             }
         }
         // Later result sets (CALL) are read and dropped.
-        self.interruptible(result.drop_result(), &NeverOp, deadline, Operation::Fetching).await?;
+        self.interruptible(result.drop_result(), &NeverOp, deadline, Operation::Fetching, false).await?;
         if !pending.is_empty() && rows.send(Ok(pending)).await.is_err() {
             return Ok(());
         }
@@ -704,6 +698,58 @@ enum Source {
     Text(String),
     Adhoc(String, Vec<Param>),
     Prepared(Statement, Vec<Param>),
+}
+
+/// What an interrupted operation reports. `settled` is its own result when it
+/// ended within the grace after KILL QUERY, None when it did not (the
+/// connection is then dropped). A whole statement the server completed is
+/// reported as completed: its effects are applied, whatever stopped the wait.
+fn after_interrupt<T>(
+    reason: Kind,
+    operation: Operation,
+    whole: bool,
+    settled: Option<mysql_async::Result<T>>,
+) -> Result<T, Failure> {
+    let (code, what) = match reason {
+        Kind::Cancelled => ("MYSQL_CANCELLED", "the operation was cancelled"),
+        Kind::Timeout => ("MYSQL_TIMEOUT", "the statement exceeded the statement timeout"),
+        _ => ("closed", "the connection was closed"),
+    };
+    let mut failure = match settled {
+        Some(Ok(value)) if whole => return Ok(value),
+        Some(Ok(_)) | Some(Err(mysql_async::Error::Server(_))) => {
+            Failure::new(reason, operation, code, format!("{what}; the server stopped the statement"))
+        }
+        _ => {
+            let mut failure = Failure::new(
+                reason,
+                operation,
+                code,
+                format!("{what}; the statement did not stop in time, so the connection was dropped"),
+            );
+            failure.connection_lost = true;
+            failure
+        }
+    };
+    failure.interrupted = true;
+    if reason == Kind::Connection {
+        failure.connection_lost = true;
+    }
+    Err(failure)
+}
+
+/// The failure of an interrupted COMMIT or ROLLBACK. The transaction's state
+/// on the server is not known, so the connection is dropped (the server rolls
+/// back what is still open), and a COMMIT's outcome is reported as unknown.
+fn unsettled_end(mut failure: Failure, commit: bool) -> Failure {
+    failure.connection_lost = true;
+    if commit {
+        failure.kind = Kind::Connection;
+        failure.code = "MYSQL_COMMIT_UNKNOWN".to_owned();
+        failure.message =
+            "COMMIT was interrupted and did not report back; whether it took effect is unknown, and the connection was dropped".to_owned();
+    }
+    failure
 }
 
 /// A statement for one-off SQL from the connection's cache.
@@ -940,5 +986,66 @@ impl Cursor {
 impl Drop for Cursor {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mysql_async::{DriverError, Error, ServerError};
+
+    fn killed() -> Error {
+        Error::Server(ServerError {
+            code: 1317,
+            message: "Query execution was interrupted".into(),
+            state: "70100".into(),
+        })
+    }
+
+    #[test]
+    fn a_statement_that_completed_after_kill_query_is_reported_as_completed() {
+        for reason in [Kind::Timeout, Kind::Cancelled, Kind::Connection] {
+            assert_eq!(after_interrupt(reason, Operation::Committing, true, Some(Ok(7))), Ok(7), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn a_row_step_that_completed_does_not_hide_the_interruption() {
+        let failure = after_interrupt(Kind::Timeout, Operation::Fetching, false, Some(Ok(7))).unwrap_err();
+        assert_eq!((failure.kind, failure.code.as_str()), (Kind::Timeout, "MYSQL_TIMEOUT"));
+        assert!(failure.interrupted && !failure.connection_lost);
+    }
+
+    #[test]
+    fn a_stopped_statement_keeps_the_connection_and_one_that_did_not_stop_drops_it() {
+        let stopped =
+            after_interrupt::<()>(Kind::Timeout, Operation::Executing, true, Some(Err(killed()))).unwrap_err();
+        assert_eq!((stopped.kind, stopped.code.as_str()), (Kind::Timeout, "MYSQL_TIMEOUT"));
+        assert!(stopped.interrupted && !stopped.connection_lost);
+        let broken = Some(Err(Error::Driver(DriverError::ConnectionClosed)));
+        let dropped = after_interrupt::<()>(Kind::Cancelled, Operation::Executing, true, broken).unwrap_err();
+        assert_eq!((dropped.kind, dropped.code.as_str()), (Kind::Cancelled, "MYSQL_CANCELLED"));
+        assert!(dropped.interrupted && dropped.connection_lost);
+        let late = after_interrupt::<()>(Kind::Timeout, Operation::Executing, true, None).unwrap_err();
+        assert!(late.interrupted && late.connection_lost);
+        let closing = after_interrupt::<()>(Kind::Connection, Operation::Executing, true, Some(Err(killed())));
+        let closing = closing.unwrap_err();
+        assert_eq!(closing.code, "closed");
+        assert!(closing.interrupted && closing.connection_lost);
+    }
+
+    #[test]
+    fn an_interrupted_commit_without_an_answer_is_of_unknown_outcome() {
+        for reason in [Kind::Timeout, Kind::Cancelled, Kind::Connection] {
+            for settled in [Some(Err(killed())), None] {
+                let failure = after_interrupt::<()>(reason, Operation::Committing, true, settled).unwrap_err();
+                let commit = unsettled_end(failure.clone(), true);
+                assert_eq!((commit.kind, commit.code.as_str()), (Kind::Connection, "MYSQL_COMMIT_UNKNOWN"));
+                assert!(commit.connection_lost && commit.breaks_connection());
+                let rollback = unsettled_end(failure, false);
+                assert_eq!(rollback.kind, reason);
+                assert!(rollback.connection_lost);
+            }
+        }
     }
 }

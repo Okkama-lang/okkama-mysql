@@ -294,9 +294,30 @@ fn statement_timeout_kills_the_query_and_keeps_the_connection() {
     limited.statement_timeout = Some(Duration::from_millis(300));
     let session = open(limited);
     let started = Instant::now();
-    let failure = session.execute("SELECT SLEEP(10)".into(), vec![]).outcome().unwrap_err();
+    // SLEEP inside a query that reads a table fails when killed (1317).
+    let failure =
+        session.execute("SELECT 1 FROM people WHERE id = 1 AND SLEEP(10)".into(), vec![]).outcome().unwrap_err();
     assert_eq!((failure.kind, failure.code.as_str()), (Kind::Timeout, "MYSQL_TIMEOUT"));
+    assert!(failure.interrupted);
     assert!(!failure.connection_lost);
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert_eq!(session.interrupts(), 1);
+    assert_eq!(rows(&session, "SELECT 2", vec![]), vec![vec![int(2)]]);
+}
+
+#[test]
+fn a_statement_the_server_completes_after_kill_query_is_reported_as_completed() {
+    if !server() {
+        return;
+    }
+    let mut limited = config("okkama");
+    limited.statement_timeout = Some(Duration::from_millis(300));
+    let session = open(limited);
+    let started = Instant::now();
+    // A bare SLEEP that is killed returns 1 and the statement succeeds: the
+    // server completed it, so it is not reported as a timeout.
+    let done = session.execute("SELECT SLEEP(10)".into(), vec![]).outcome().expect("completed after KILL QUERY");
+    assert_eq!(done.affected, 0);
     assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
     assert_eq!(session.interrupts(), 1);
     assert_eq!(rows(&session, "SELECT 2", vec![]), vec![vec![int(2)]]);
@@ -309,12 +330,12 @@ fn cancellation_releases_the_waiter_and_stops_the_server() {
     }
     let session = open(config("okkama"));
     let watcher = open(config("okkama"));
-    let running = session.execute("SELECT SLEEP(20)".into(), vec![]);
+    let running = session.execute("SELECT 1 FROM people WHERE id = 1 AND SLEEP(20)".into(), vec![]);
     std::thread::sleep(Duration::from_millis(300));
     let thread = session.thread_id();
     let busy = rows(
         &watcher,
-        "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ? AND INFO LIKE 'SELECT SLEEP%'",
+        "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ? AND INFO LIKE '%SLEEP(20)%'",
         vec![Param::UInt(thread.into())],
     );
     assert_eq!(busy, vec![vec![int(1)]]);
@@ -326,7 +347,7 @@ fn cancellation_releases_the_waiter_and_stops_the_server() {
     assert!(started.elapsed() < Duration::from_secs(3));
     let idle = rows(
         &watcher,
-        "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ? AND INFO LIKE 'SELECT SLEEP%'",
+        "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ? AND INFO LIKE '%SLEEP(20)%'",
         vec![Param::UInt(thread.into())],
     );
     assert_eq!(idle, vec![vec![int(0)]], "the server stopped executing");
@@ -346,7 +367,7 @@ fn close_is_bounded_and_refuses_later_work() {
         return;
     }
     let session = open(config("okkama"));
-    let running = session.execute("SELECT SLEEP(30)".into(), vec![]);
+    let running = session.execute("SELECT 1 FROM people WHERE id = 1 AND SLEEP(30)".into(), vec![]);
     std::thread::sleep(Duration::from_millis(200));
     let started = Instant::now();
     session.close();
