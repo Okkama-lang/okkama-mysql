@@ -5,6 +5,13 @@ on:
   push:
     branches: [main, work/mysql-package]
   workflow_dispatch:
+    inputs:
+      sdk_candidate:
+        description: >-
+          Okkama-lang/okkama commit (full SHA) whose SDK crates are packed on the runner
+          into a local Cargo source; empty = OKKAMA_SDK_CANDIDATE below
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -15,7 +22,17 @@ concurrency:
 
 env:
   OKKAMA_VERSION: "0.7.2"
+  # sha256 of okkama-0.7.2-linux-x86_64.tar.gz as published on 2026-12-03
+  OKKAMA_SHA256: "a2f20fea1d38506cd62a1848946b16a77c1ab62428d4235254ed02d38c31dbc5"
   RUST_VERSION: "1.97"
+  # mysql:8.4.13, multi-arch index digest
+  MYSQL_IMAGE: "mysql:8.4.13@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5"
+  # The Okkama Rust SDK (okkama-ext 0.1.0, Okkama-lang/okkama#1238) is not on
+  # crates.io. A full SHA here (or the sdk_candidate input) makes the native
+  # job pack that commit's SDK crates with `cargo package` and build against
+  # them through Cargo source replacement. Empty: the job uses crates.io if the
+  # SDK is published there and fails with BLOCKED otherwise.
+  OKKAMA_SDK_CANDIDATE: ""
   CARGO_TERM_COLOR: never
 
 jobs:
@@ -25,9 +42,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Install released Okkama/Blade (sha256 checked)
+      - name: Install released Okkama/Blade (sha256 pinned)
         run: |
-          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_VERSION"
+          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_VERSION" "$OKKAMA_SHA256"
           echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
       - name: Format
         run: okkama fmt --check src/mysql.ok src/native.ok tests/live.ok
@@ -63,7 +80,7 @@ jobs:
         run: cargo build --locked --manifest-path core/Cargo.toml
       - name: Unit tests
         run: cargo test --locked --manifest-path core/Cargo.toml --lib
-      - name: Start MySQL 8.4 with TLS and test data
+      - name: Start MySQL 8.4 with TLS and test data (pinned image)
         run: scripts/mysql-up.sh
       - name: Integration tests against the real server
         env:
@@ -73,32 +90,98 @@ jobs:
         if: failure()
         run: docker logs --tail 50 okkama-mysql-test || true
 
+  sdk:
+    name: Where the Rust SDK comes from
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      candidate: ${{ steps.pick.outputs.candidate }}
+      published: ${{ steps.pick.outputs.published }}
+      label: ${{ steps.pick.outputs.label }}
+    steps:
+      - id: pick
+        env:
+          INPUT: ${{ inputs.sdk_candidate }}
+        run: |
+          candidate="${INPUT:-$OKKAMA_SDK_CANDIDATE}"
+          published=0
+          if [ -n "$candidate" ]; then
+            if ! printf '%s' "$candidate" | grep -Eq '^[0-9a-f]{40}$'; then
+              echo "::error::the SDK candidate must be a full 40-character commit SHA, got '$candidate'"
+              exit 1
+            fi
+            label="SDK candidate ${candidate:0:12}, packed locally"
+          elif curl -fsS https://index.crates.io/ok/ka/okkama-ext 2>/dev/null | grep -q '"vers":"0.1.0"'; then
+            published=1
+            label="SDK 0.1.0 from crates.io"
+          else
+            label="SDK not available"
+          fi
+          echo "$label"
+          {
+            echo "candidate=$candidate"
+            echo "published=$published"
+            echo "label=$label"
+          } >> "$GITHUB_OUTPUT"
+
   native-and-smoke:
-    name: Native library, Okkama end-to-end, Blade smoke (needs the SDK)
+    name: Native library, Okkama end-to-end, Blade smoke, linux x86_64 (${{ needs.sdk.outputs.label }})
+    needs: sdk
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      # How Cargo reaches the unpublished okkama-ext (Okkama-lang/okkama#1238):
-      # "git=URL,rev=REV" once it is in a public repository. Unset today.
-      OKKAMA_EXT_PATCH: ${{ vars.OKKAMA_EXT_PATCH }}
+      SDK_CANDIDATE: ${{ needs.sdk.outputs.candidate }}
+      OKKAMA_SDK_PUBLISHED: ${{ needs.sdk.outputs.published }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install released Okkama/Blade (sha256 checked)
-        run: |
-          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_VERSION"
-          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
       - name: SDK availability
         run: |
-          if [ -z "$OKKAMA_EXT_PATCH" ]; then
-            echo "::error title=BLOCKED: SDK not public::okkama-ext 0.1.0 is neither on crates.io nor in a public repository (Okkama-lang/okkama#1238). The native library cannot be built, so the Okkama end-to-end tests and the Blade build/run below do not run. This job fails on purpose instead of showing a skipped integration as green."
+          if [ -z "$SDK_CANDIDATE" ] && [ "$OKKAMA_SDK_PUBLISHED" != "1" ]; then
+            echo "::error title=BLOCKED: SDK not available::okkama-ext 0.1.0 is not on crates.io (Okkama-lang/okkama#1238) and no SDK candidate commit is set (OKKAMA_SDK_CANDIDATE or the sdk_candidate input). The native library cannot be built, so the Okkama end-to-end tests and the Blade build/run below do not run. This job fails on purpose instead of showing a skipped integration as green."
             exit 1
           fi
+      - name: Native x86_64 runner, no emulation
+        run: |
+          uname -sm
+          test "$(uname -m)" = x86_64
+      - name: Install released Okkama/Blade (sha256 pinned)
+        run: |
+          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_VERSION" "$OKKAMA_SHA256"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
       - name: Rust toolchain
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
-      - name: Start MySQL 8.4 with TLS and test data
-        run: scripts/mysql-up.sh
+          rustc --version --verbose
+          cargo --version
+      - name: SDK candidate sources (public Okkama, sparse checkout at the pinned commit)
+        if: env.SDK_CANDIDATE != ''
+        uses: actions/checkout@v4
+        with:
+          repository: Okkama-lang/okkama
+          ref: ${{ env.SDK_CANDIDATE }}
+          path: .sdk-candidate-source
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /okkama-rs/Cargo.toml
+            /okkama-rs/crates/okkama-ext/
+            /okkama-rs/crates/okkama-ext-abi/
+            /okkama-rs/crates/okkama-ext-macros/
+      - name: Pack the SDK candidate (cargo package) into a local Cargo source
+        if: env.SDK_CANDIDATE != ''
+        run: |
+          test "$(git -C .sdk-candidate-source rev-parse HEAD)" = "$SDK_CANDIDATE"
+          scripts/sdk-candidate.sh .sdk-candidate-source "$RUNNER_TEMP/sdk"
+          rm -rf .sdk-candidate-source
+          sha256sum "$RUNNER_TEMP"/sdk/packages/*.crate
+          echo "OKKAMA_SDK_CANDIDATE=$RUNNER_TEMP/sdk" >> "$GITHUB_ENV"
+      - name: Start MySQL 8.4 with TLS and test data (pinned image)
+        run: |
+          scripts/mysql-up.sh
+          docker image inspect --format '{{.Id}} {{.Architecture}}' "$MYSQL_IMAGE"
+          docker exec okkama-mysql-test mysql -uroot -proot-test-only -N -e "SELECT VERSION()" 2>/dev/null
       - name: README examples through blade sync/build/run in an independent project
         env:
           MYSQL_PORT: "33061"
@@ -110,5 +193,17 @@ jobs:
           for example in quickstart pool; do
             SMOKE_DIR="$RUNNER_TEMP/smoke-$example" scripts/consumer-smoke.sh ".test/readme/$example.ok" "tests/readme/$example.out"
           done
+      - name: The library Blade built
+        run: |
+          library="$RUNNER_TEMP/smoke-quickstart/app/target/native/mysql/extension.so"
+          file "$library"
+          # The exports match src/native.ok (formatted, without its comments).
+          okkama ext declare "$library" > "$RUNNER_TEMP/declared.ok"
+          okkama fmt "$RUNNER_TEMP/declared.ok" > "$RUNNER_TEMP/declared-fmt.ok"
+          strip() { grep -v -E '^[[:space:]]*(//|$)' "$1"; }
+          diff -u <(strip src/native.ok) <(strip "$RUNNER_TEMP/declared-fmt.ok")
       - name: Okkama end-to-end tests through the native library
         run: okkama run --ext "$RUNNER_TEMP/smoke-quickstart/app/target/native/mysql/extension.so" tests/live.ok
+      - name: Server log on failure
+        if: failure()
+        run: docker logs --tail 50 okkama-mysql-test || true
