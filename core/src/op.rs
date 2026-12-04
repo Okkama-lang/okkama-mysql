@@ -1,6 +1,7 @@
 //! A running operation that the VM thread waits for in bounded slices.
 //!
-//! The Rust SDK's blocking functions do not see the host's cancellation flag,
+//! The Rust SDK revision this package builds on (d208221d1) does not show
+//! blocking functions the host's cancellation flag (a later one does, #1257),
 //! and a cancelled Okkama task stays pending until the native job returns.
 //! So an operation runs on the adapter's runtime, and Okkama waits for it in
 //! slices (`wait`): a cancelled task is released after at most one slice, and

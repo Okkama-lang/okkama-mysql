@@ -43,8 +43,9 @@ is unpublished.
 
 ## Threads and waiting
 
-docs/extensions.md asks for VM-thread callbacks under 1 ms, and the Rust SDK's
-`#[native(blocking)]` functions cannot see the host's cancellation flag. The host also keeps
+docs/extensions.md asks for VM-thread callbacks under 1 ms, and in the SDK revision this
+package builds on (d208221d1) `#[native(blocking)]` functions cannot see the host's
+cancellation flag (a later revision adds `&Cancel`, #1257). The host also keeps
 a cancelled language Future pending until the native job returns. A query running inside one
 blocking call would therefore hold up every Okkama timeout and cancellation for as long as
 the query runs (checked: a 3 s blocking call under a 100 ms `Within` times out after 3005 ms;

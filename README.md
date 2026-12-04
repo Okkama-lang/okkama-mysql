@@ -348,8 +348,9 @@ idle and lifetime limits, and health checks (`MysqlHealth`). A pooled lease is a
   columns or `CAST(? AS BINARY)`.
 - **Cancellation is cooperative.** It takes at most one 50 ms slice locally, and a long
   statement costs about 20 small native calls a second. Server-side stopping is best effort,
-  bounded by `interrupt_grace`, after which the connection is dropped. #1257 asks the SDK to
-  expose the host's cancellation flag, which would remove the slices.
+  bounded by `interrupt_grace`, after which the connection is dropped. The SDK revision this
+  package builds on does not expose the host's cancellation flag; a later SDK revision does
+  (#1257), which would remove the slices.
 - **Row reading.** While a `MysqlRows` is open, its connection is `DbBusy`. `Row.int` stops at
   64 bits (see [Types](#types)).
 - **macOS release builds** keep line tables (`debug = "line-tables-only"`), because the Xcode 27
