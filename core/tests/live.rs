@@ -324,6 +324,33 @@ fn a_statement_the_server_completes_after_kill_query_is_reported_as_completed() 
 }
 
 #[test]
+fn statement_cache_zero_runs_parameterized_one_off_statements() {
+    if !server() {
+        return;
+    }
+    let mut uncached = config("okkama");
+    uncached.statement_cache = 0;
+    let session = open(uncached);
+    for (id, name) in [(1, "Ada"), (2, "Grace"), (1, "Ada")] {
+        let found = rows(&session, "SELECT name FROM people WHERE id = ?", vec![Param::Int(id)]);
+        assert_eq!(found, vec![vec![Cell::Text(name.into())]]);
+    }
+    session.execute("CREATE TEMPORARY TABLE once (n INT)".into(), vec![]).outcome().unwrap();
+    for n in 0..3 {
+        let written = session.execute("INSERT INTO once VALUES (?)".into(), vec![Param::Int(n)]).outcome().unwrap();
+        assert_eq!(written.affected, 1);
+    }
+    let failed = session.execute("INSERT INTO once VALUES (? + ?)".into(), vec![Param::Int(1)]).outcome().unwrap_err();
+    assert_eq!(failed.code, "MYSQL_PARAMETER_COUNT");
+    // Every statement prepared for one use was closed after it ran.
+    let status = rows(&session, "SHOW SESSION STATUS LIKE 'Com_stmt_%'", vec![]);
+    let count = |name: &str| status.iter().find(|row| row[0] == Cell::Text(name.into())).map(|row| row[1].clone());
+    // 3 reads, 3 writes and the refused one: each prepared once and closed.
+    assert_eq!(count("Com_stmt_execute"), Some(Cell::Text("6".into())), "{status:?}");
+    assert_eq!(count("Com_stmt_close"), Some(Cell::Text("7".into())), "{status:?}");
+}
+
+#[test]
 fn cancellation_releases_the_waiter_and_stops_the_server() {
     if !server() {
         return;

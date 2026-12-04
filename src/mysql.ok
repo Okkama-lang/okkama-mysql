@@ -243,7 +243,8 @@ object MysqlOptions {
             batch;
         }
 
-        // Statements kept prepared per connection for SQL with values.
+        // Statements kept prepared per connection for SQL with values; with 0,
+        // each one is prepared for its use and closed after it ran.
         statement_cache is int {
             statements;
         }

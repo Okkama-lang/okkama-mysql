@@ -171,11 +171,19 @@ impl Session {
                             let result: QueryResult<'_, '_, TextProtocol> = link.conn.query_iter(sql).await?;
                             result.drop_result().await?;
                         } else {
-                            let statement = cached(link, &sql, capacity).await?;
-                            arity(&statement, params.len())?;
-                            let values: Vec<Value> = params.into_iter().map(Param::into_value).collect();
-                            let result = link.conn.exec_iter(&statement, Params::Positional(values)).await?;
-                            result.drop_result().await?;
+                            let (statement, once) = cached(link, &sql, capacity).await?;
+                            let ran = async {
+                                arity(&statement, params.len())?;
+                                let values: Vec<Value> = params.into_iter().map(Param::into_value).collect();
+                                let result = link.conn.exec_iter(&statement, Params::Positional(values)).await?;
+                                result.drop_result().await
+                            }
+                            .await;
+                            if once && in_step(&ran) {
+                                // The outcome is the statement's; a failed close shows on the next use.
+                                let _ = link.conn.close(statement).await;
+                            }
+                            ran?;
                         }
                         Ok(Execution {
                             affected: link.conn.affected_rows(),
@@ -527,7 +535,7 @@ impl Session {
                 self.drain(result, batch, deadline, stop, opened, rows).await
             }
             Source::Adhoc(sql, params) => {
-                let statement = self
+                let (statement, once) = self
                     .interruptible(
                         cached(link, &sql, self.config.statement_cache),
                         signal,
@@ -536,18 +544,27 @@ impl Session {
                         true,
                     )
                     .await?;
-                arity(&statement, params.len()).map_err(|error| Failure::from_mysql(&error, Operation::Executing))?;
-                let values: Vec<Value> = params.into_iter().map(Param::into_value).collect();
-                let result = self
-                    .interruptible(
-                        link.conn.exec_iter(&statement, Params::Positional(values)),
-                        signal,
-                        deadline,
-                        Operation::Executing,
-                        false,
-                    )
-                    .await?;
-                self.drain(result, batch, deadline, stop, opened, rows).await
+                let outcome = async {
+                    arity(&statement, params.len())
+                        .map_err(|error| Failure::from_mysql(&error, Operation::Executing))?;
+                    let values: Vec<Value> = params.into_iter().map(Param::into_value).collect();
+                    let result = self
+                        .interruptible(
+                            link.conn.exec_iter(&statement, Params::Positional(values)),
+                            signal,
+                            deadline,
+                            Operation::Executing,
+                            false,
+                        )
+                        .await?;
+                    self.drain(result, batch, deadline, stop, opened, rows).await
+                }
+                .await;
+                if once && outcome.as_ref().err().is_none_or(|failure| !failure.breaks_connection()) {
+                    // Not kept in the cache (statement_cache 0): closed once its rows are read.
+                    let _ = link.conn.close(statement).await;
+                }
+                outcome
             }
             Source::Prepared(statement, params) => {
                 arity(&statement, params.len()).map_err(|error| Failure::from_mysql(&error, Operation::Executing))?;
@@ -752,22 +769,38 @@ fn unsettled_end(mut failure: Failure, commit: bool) -> Failure {
     failure
 }
 
-/// A statement for one-off SQL from the connection's cache.
-async fn cached(link: &mut Link, sql: &str, capacity: usize) -> mysql_async::Result<Statement> {
+/// A statement for one-off SQL from the connection's cache, and whether it
+/// is used once: with a cache of 0 it is not kept, and the caller closes it
+/// after running it (COM_STMT_CLOSE before that would run a closed handle).
+async fn cached(link: &mut Link, sql: &str, capacity: usize) -> mysql_async::Result<(Statement, bool)> {
     if let Some(index) = link.cache.iter().position(|(text, _)| text == sql) {
         let entry = link.cache.remove(index).expect("cached statement");
         let statement = entry.1.clone();
         link.cache.push_back(entry);
-        return Ok(statement);
+        return Ok((statement, false));
     }
     let statement = link.conn.prep(sql).await?;
+    if capacity == 0 {
+        return Ok((statement, true));
+    }
     link.cache.push_back((sql.to_owned(), statement.clone()));
     while link.cache.len() > capacity {
         if let Some((_, old)) = link.cache.pop_front() {
             link.conn.close(old).await?;
         }
     }
-    Ok(statement)
+    Ok((statement, false))
+}
+
+/// Whether the connection is still in step after a statement's result: it
+/// succeeded, the server refused it, or it was refused before being sent.
+fn in_step<T>(result: &mysql_async::Result<T>) -> bool {
+    matches!(
+        result,
+        Ok(_)
+            | Err(mysql_async::Error::Server(_))
+            | Err(mysql_async::Error::Driver(mysql_async::DriverError::StmtParamsMismatch { .. }))
+    )
 }
 
 /// Refuses a wrong number of values before anything is sent: mysql_async
@@ -1047,5 +1080,14 @@ mod tests {
                 assert!(rollback.connection_lost);
             }
         }
+    }
+
+    #[test]
+    fn in_step_tells_a_usable_connection_from_a_broken_one() {
+        assert!(in_step(&Ok::<(), Error>(())));
+        assert!(in_step::<()>(&Err(killed())));
+        let mismatch = DriverError::StmtParamsMismatch { required: 2, supplied: 1 };
+        assert!(in_step::<()>(&Err(Error::Driver(mismatch))));
+        assert!(!in_step::<()>(&Err(Error::Driver(DriverError::ConnectionClosed))));
     }
 }

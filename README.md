@@ -220,7 +220,8 @@ async main() is int {
 | `MysqlDecimalText(decimal)` | | A decimal in plain notation (`350.5001`, never `3.505001e2`). |
 
 Placeholders are `?`. A statement *with* values is prepared once per connection (LRU of
-`statement_cache`) and runs through the binary protocol, so values never become SQL text. A
+`statement_cache`) and runs through the binary protocol, so values never become SQL text. With
+`statement_cache: 0` it is prepared for each use and closed after it ran. A
 statement *without* values runs through the text protocol, which accepts any statement; `?` is
 not a placeholder there.
 
