@@ -41,10 +41,33 @@ certificate.
 | `tests/live.ok` through the native library, MySQL 8.4 | 14/14 |
 | `okkama run -t src/mysql.ok` | pass |
 | Independent Blade project: `blade sync` and `okkama check` of the README quickstart | pass |
-| `blade build` / `blade run` on Linux | **not done**: rustc segfaults under qemu emulation, so Blade cannot run Cargo there. The CI job runs it natively on x86_64 once the SDK is public (issue #4). |
+| `blade build` / `blade run` on Linux | **not done**: rustc segfaults under qemu emulation, so Blade cannot run Cargo there. Done natively on an x86_64 runner on 2026-12-05 (next section, issue #4). |
 
 The Rust core's unit and integration tests also run natively on x86_64 in hosted CI
 (ubuntu-24.04, MySQL 8.4 with TLS).
+
+## Linux x86_64, native (GitHub runner ubuntu-24.04, 2026-12-05)
+
+CI run [47413935473](https://github.com/Okkama-lang/okkama-mysql/actions/runs/47413935473), commit dfca369 of this branch, started by hand with the input
+`sdk_candidate=43e69a8955ce936d7cc3be1a42c219b984836cef` (Okkama `feature/1238-sdk-074`, based on
+v0.7.3). The runner is x86_64 (`uname -m` checked by the job), no emulation and no cross build.
+
+| Pinned | Value |
+|---|---|
+| Okkama / Blade | 0.7.3, `okkama-0.7.3-linux-x86_64.tar.gz` sha256 e93a96fc… (pinned and checked) |
+| Rust | 1.97.1, host `x86_64-unknown-linux-gnu` |
+| MySQL | `mysql:8.4.13@sha256:dda33f32…` (amd64 image), server reports 8.4.13 |
+| SDK | sparse checkout of the public Okkama at 43e69a8955ce, `cargo package` of the three crates with verification; `.crate` sha256 `okkama-ext` c82312cd…, `okkama-ext-abi` 07149d77…, `okkama-ext-macros` ecec4ad4… (the same on macOS arm64) |
+
+| Check | Result |
+|---|---|
+| Directory source: 142 crates.io packages checked against the lock, 3 packed; source replacement in the project's `.cargo/config.toml`, `native/Cargo.toml` unchanged | pass |
+| Independent Blade project from `git archive HEAD`: `blade sync`, `okkama check`, `blade build` (`cargo build --release --locked`), `blade run` of both README examples, output compared, `blade run --no-native` refuses | pass |
+| The library Blade built | ELF 64-bit x86-64 shared object; `okkama ext declare` matches `src/native.ok` |
+| `tests/live.ok` through that library against MySQL 8.4 with TLS | 15/15 |
+| Rust core: rustfmt, clippy, unit and integration tests against MySQL 8.4; Okkama modules with 0.7.3 | pass (same run) |
+
+Pushes without a candidate still fail the native job with `BLOCKED`, as designed.
 
 ## SDK packed locally (2026-12-05, mechanics only)
 

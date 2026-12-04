@@ -19,9 +19,9 @@ those jobs fail with `BLOCKED`.
 
 | Component | Version | Notes |
 |---|---|---|
-| Okkama / Blade | 0.7.3 (release archives; 0.7.2 also verified) | Native extensions need ABI 1, which loads on Unix only. macOS arm64 is fully verified. On Linux x86_64 the end-to-end tests pass and Blade sync/check works, but Blade build was not run there (see [docs/verification.md](docs/verification.md)). |
+| Okkama / Blade | 0.7.3 (release archives; 0.7.2 also verified) | Native extensions need ABI 1, which loads on Unix only. macOS arm64 and Linux x86_64 are fully verified; Linux x86_64 natively in CI with a packed SDK candidate (see [docs/verification.md](docs/verification.md)). |
 | Native ABI | 1 (`OKKAMA_EXT_ABI`) | Matched exactly by the host. |
-| Okkama Rust SDK | `okkama-ext` 0.1.0, revision d208221d1 (#1238) | **Not published** yet (no crates.io release). Packed locally from an Okkama source tree; see [Installation](#installation). |
+| Okkama Rust SDK | `okkama-ext` 0.1.0, revisions d208221d1 and candidate 43e69a8955ce (#1238) | **Not published** yet (no crates.io release). Packed locally from an Okkama source tree; see [Installation](#installation). |
 | Rust | 1.97 or newer, edition 2024 | Blade runs `cargo build --release --locked`. |
 | MySQL server | 8.4 LTS (tested 8.4.13) | `caching_sha2_password` and `mysql_native_password`. |
 | MariaDB server | 11.4 (tested 11.4.14) | The same test suites pass. |
