@@ -58,10 +58,11 @@ stays open until the native CI job passes on an x86_64 runner).
 | `cargo package` of the three crates, sha256 of the `.crate` files | `okkama-ext` 908dcc60…, `okkama-ext-abi` eca69733…, `okkama-ext-macros` 22eb9a03… | identical |
 | Directory source: 142 crates.io packages checked against the lock, 3 packed | pass | pass |
 | `cargo build --release --locked --offline` of `native/` against it (lock unchanged) | pass | pass |
-| Independent Blade project, `blade sync` / `blade build` / `blade run` of both README examples (`mysql:8.4.13` by digest), output compared, `--no-native` refuses | pass | not run |
+| Independent Blade project with Okkama 0.7.2, `blade sync` / `blade build` / `blade run` of both README examples (`mysql:8.4.13` by digest), output compared, `--no-native` refuses | pass | not run |
 | `tests/live.ok` through the library Blade built | 15/15 | not run |
 | `okkama ext declare` of that library | matches `src/native.ok` (formatted, without comments) | not run |
 | Without a packed SDK, `consumer-smoke.sh` stops with `BLOCKED` (exit 3) | pass | not run |
+| The same Blade smoke (both examples) and `tests/live.ok` with released Okkama 0.7.3; module fmt/lint/check/tests with 0.7.3 | pass, 15/15 | not run |
 
 The SDK crates at d208221d1 are `publish = false`. Cargo then does not verify a set of
 unpublished crates against each other (it looks for the siblings on crates.io), so the script

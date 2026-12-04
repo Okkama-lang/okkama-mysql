@@ -19,7 +19,7 @@ those jobs fail with `BLOCKED`.
 
 | Component | Version | Notes |
 |---|---|---|
-| Okkama / Blade | 0.7.2 (release archives) | Native extensions need ABI 1, which loads on Unix only. macOS arm64 is fully verified. On Linux x86_64 the end-to-end tests pass and Blade sync/check works, but Blade build was not run there (see [docs/verification.md](docs/verification.md)). |
+| Okkama / Blade | 0.7.3 (release archives; 0.7.2 also verified) | Native extensions need ABI 1, which loads on Unix only. macOS arm64 is fully verified. On Linux x86_64 the end-to-end tests pass and Blade sync/check works, but Blade build was not run there (see [docs/verification.md](docs/verification.md)). |
 | Native ABI | 1 (`OKKAMA_EXT_ABI`) | Matched exactly by the host. |
 | Okkama Rust SDK | `okkama-ext` 0.1.0, revision d208221d1 (#1238) | **Not published** yet (no crates.io release). Packed locally from an Okkama source tree; see [Installation](#installation). |
 | Rust | 1.97 or newer, edition 2024 | Blade runs `cargo build --release --locked`. |
@@ -35,7 +35,7 @@ are packed locally with `cargo package`, the way they would be published, and th
 replaces crates.io with a local directory that holds them (Cargo source replacement; no
 `[patch]`, `path` or `git` anywhere). Steps from a clean checkout:
 
-1. Install Okkama 0.7.2 from the [release page](https://github.com/Okkama-lang/okkama/releases/tag/v0.7.2).
+1. Install Okkama 0.7.3 from the [release page](https://github.com/Okkama-lang/okkama/releases/tag/v0.7.3).
    Check the `.sha256`, then run `./install.sh --prefix DIR` and put `DIR/bin` on `PATH`.
 2. Pack the SDK: from an Okkama source tree at the SDK revision (a checkout of
    `Okkama-lang/okkama`; `okkama-rs/Cargo.toml` and the three `okkama-rs/crates/okkama-ext*`
@@ -377,7 +377,7 @@ idle and lifetime limits, and health checks (`MysqlHealth`). A pooled lease is a
 | Test server (MySQL 8.4 or MariaDB 11.4, TLS, test data) | `scripts/mysql-up.sh` (`MYSQL_IMAGE=mariadb:11.4 MYSQL_PORT=33062 MYSQL_CONTAINER=okkama-mariadb-test` for MariaDB); `scripts/mysql-down.sh [--remove]` | Docker |
 | Rust unit tests | `cargo test --locked --manifest-path core/Cargo.toml --lib` | Rust |
 | Rust integration tests: TLS, all types through both protocols, parameters, transactions, errors, timeout, cancellation with a server-side check, bounded close, cursors, prepared statements, concurrency | `cargo test --locked --manifest-path core/Cargo.toml --test live` (with `MYSQL_TEST_REQUIRED=1`, a missing server fails) | the test server |
-| Okkama module tests | `okkama run -t src/mysql.ok` | Okkama 0.7.2 |
+| Okkama module tests | `okkama run -t src/mysql.ok` | Okkama 0.7.3 |
 | Okkama end-to-end through the native library: 15 checks, including the std pool (overload and recovery) and concurrent tasks | `cargo --config /PATH/TO/sdk/config.toml build --release --locked --manifest-path native/Cargo.toml`, then `okkama run --ext native/target/release/libokkama_mysql.{dylib,so} tests/live.ok` | packed SDK (`scripts/sdk-candidate.sh`), the test server |
 | Independent Blade project (`blade sync/build/run`) running the README examples | `scripts/readme-examples.sh` and then `scripts/consumer-smoke.sh .test/readme/quickstart.ok tests/readme/quickstart.out` | packed SDK (`OKKAMA_SDK_CANDIDATE=/PATH/TO/sdk`), the test server |
 
@@ -389,7 +389,7 @@ The test settings are `MYSQL_TEST_HOST`, `MYSQL_TEST_PORT` (33061), `MYSQL_TEST_
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pull requests with
 `contents: read` permissions:
 
-- **okkama**: released Okkama 0.7.2 (sha256 checked). It runs `okkama fmt --check`, `okkama lint`
+- **okkama**: released Okkama 0.7.3 (sha256 pinned). It runs `okkama fmt --check`, `okkama lint`
   and `okkama check` on the modules, tests and README examples, plus the module tests.
 - **core**: rustfmt, clippy `-D warnings`, `cargo build --locked`, unit tests, and integration
   tests against a real MySQL 8.4 server with TLS and test data. A missing server fails the job.
@@ -397,13 +397,13 @@ The test settings are `MYSQL_TEST_HOST`, `MYSQL_TEST_PORT` (33061), `MYSQL_TEST_
   `blade build` in an independent Blade project made from the README examples, runs them with
   `blade run`, compares the library's exports with `src/native.ok` and runs `tests/live.ok`
   against MySQL 8.4 with TLS. The SDK comes from a candidate commit of the public Okkama
-  repository, set in `OKKAMA_SDK_CANDIDATE` in the workflow or in the `sdk_candidate` input of a
+  repository, set in `OKKAMA_SDK_COMMIT` in the workflow or in the `sdk_candidate` input of a
   manual run: the job sparse-checks out that commit and packs the SDK with
   `scripts/sdk-candidate.sh`. With no candidate and no SDK on crates.io, the job **fails on
   purpose with `BLOCKED`**, so the end-to-end tests and the Blade build and run never show as
   green without having run.
 
-Pinned versions: Okkama 0.7.2 (archive sha256), Rust 1.97, `mysql:8.4.13` by digest, the SDK
+Pinned versions: Okkama 0.7.3 (archive sha256), Rust 1.97, `mysql:8.4.13` by digest, the SDK
 candidate by commit.
 
 ## Layout

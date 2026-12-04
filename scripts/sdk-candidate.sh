@@ -32,6 +32,10 @@ STAGE="$OUT/stage"
 # A workspace of just the three crates, with Okkama's [workspace.package], packs
 # them without the rest of the Okkama tree.
 for crate in "${CRATES[@]}"; do
+    if [[ ! -f "$SOURCE/okkama-rs/crates/$crate/Cargo.toml" ]]; then
+        echo "$SOURCE has no okkama-rs/crates/$crate: not an SDK $crate candidate (#1238)" >&2
+        exit 1
+    fi
     cp -R "$SOURCE/okkama-rs/crates/$crate" "$STAGE/crates/$crate"
 done
 {

@@ -9,7 +9,7 @@ on:
       sdk_candidate:
         description: >-
           Okkama-lang/okkama commit (full SHA) whose SDK crates are packed on the runner
-          into a local Cargo source; empty = OKKAMA_SDK_CANDIDATE below
+          into a local Cargo source; empty = OKKAMA_SDK_COMMIT below
         required: false
         default: ""
 
@@ -21,9 +21,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  OKKAMA_VERSION: "0.7.2"
-  # sha256 of okkama-0.7.2-linux-x86_64.tar.gz as published on 2026-12-03
-  OKKAMA_SHA256: "a2f20fea1d38506cd62a1848946b16a77c1ab62428d4235254ed02d38c31dbc5"
+  OKKAMA_VERSION: "0.7.3"
+  # sha256 of okkama-0.7.3-linux-x86_64.tar.gz as published on 2026-12-05
+  OKKAMA_SHA256: "e93a96fcbafbd64d27b8c395f6ef08b4f6982c7e247bde56ff6e24586627b612"
   RUST_VERSION: "1.97"
   # mysql:8.4.13, multi-arch index digest
   MYSQL_IMAGE: "mysql:8.4.13@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5"
@@ -32,12 +32,12 @@ env:
   # job pack that commit's SDK crates with `cargo package` and build against
   # them through Cargo source replacement. Empty: the job uses crates.io if the
   # SDK is published there and fails with BLOCKED otherwise.
-  OKKAMA_SDK_CANDIDATE: ""
+  OKKAMA_SDK_COMMIT: ""
   CARGO_TERM_COLOR: never
 
 jobs:
   okkama:
-    name: Okkama modules (released 0.7.2)
+    name: Okkama modules (released 0.7.3)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -103,7 +103,7 @@ jobs:
         env:
           INPUT: ${{ inputs.sdk_candidate }}
         run: |
-          candidate="${INPUT:-$OKKAMA_SDK_CANDIDATE}"
+          candidate="${INPUT:-$OKKAMA_SDK_COMMIT}"
           published=0
           if [ -n "$candidate" ]; then
             if ! printf '%s' "$candidate" | grep -Eq '^[0-9a-f]{40}$'; then
@@ -137,7 +137,7 @@ jobs:
       - name: SDK availability
         run: |
           if [ -z "$SDK_CANDIDATE" ] && [ "$OKKAMA_SDK_PUBLISHED" != "1" ]; then
-            echo "::error title=BLOCKED: SDK not available::okkama-ext 0.1.0 is not on crates.io (Okkama-lang/okkama#1238) and no SDK candidate commit is set (OKKAMA_SDK_CANDIDATE or the sdk_candidate input). The native library cannot be built, so the Okkama end-to-end tests and the Blade build/run below do not run. This job fails on purpose instead of showing a skipped integration as green."
+            echo "::error title=BLOCKED: SDK not available::okkama-ext 0.1.0 is not on crates.io (Okkama-lang/okkama#1238) and no SDK candidate commit is set (OKKAMA_SDK_COMMIT or the sdk_candidate input). The native library cannot be built, so the Okkama end-to-end tests and the Blade build/run below do not run. This job fails on purpose instead of showing a skipped integration as green."
             exit 1
           fi
       - name: Native x86_64 runner, no emulation
