@@ -69,6 +69,45 @@ v0.7.3). The runner is x86_64 (`uname -m` checked by the job), no emulation and 
 
 Pushes without a candidate still fail the native job with `BLOCKED`, as designed.
 
+### CANDIDATE run: SDK archives with LICENSE (2026-12-05)
+
+A candidate run: it does not change acceptance, and the final SDK is checked again before the
+release.
+
+CI run [47501208803](https://github.com/Okkama-lang/okkama-mysql/actions/runs/47501208803), commit
+0865f1c of this branch (package content as at 5b6c9e4), inputs
+`sdk_candidate=183536218c4974dbe638a881cd6d367ef29e029f` (Okkama `release/074`; every `.crate`
+carries the repository's LICENSE since 9b0bcf240) and `sdk_crate_sha256` with the values below.
+All four jobs green.
+
+| | |
+|---|---|
+| SDK commit | `183536218c4974dbe638a881cd6d367ef29e029f`, packed by `package()` of its `tools/sdk/check.py`: file lists as `tools/sdk/package-files.txt`, `legal: LICENSE in every package, byte for byte as the repository's` |
+| `okkama-ext-abi-0.1.0.crate` | sha256 `514da5d29c86586aa61706bfe736e4fcc135dc39fb5e3d5f6d82501f8a8e3554` (as expected) |
+| `okkama-ext-macros-0.1.0.crate` | sha256 `50951a7998385bfa24c90fdb6b473339191c8af81a6381095d5aa902a7404699` (as expected) |
+| `okkama-ext-0.1.0.crate` | sha256 `be7ae499fa33d0f86a050ad5617bd84e6b1868ef93a1817e1c9d1b85d4a39211` (as expected) |
+| Host | public Okkama/Blade 0.7.3 (ABI 1), `okkama-0.7.3-linux-x86_64.tar.gz` sha256 `e93a96fcbafbd64d27b8c395f6ef08b4f6982c7e247bde56ff6e24586627b612` |
+| Rust | 1.97.1 (8bab26f4f 2026-07-14), host `x86_64-unknown-linux-gnu` |
+| MySQL | `mysql:8.4.13@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5`, amd64 image `sha256:33f341bb4280a492e81e481adfb539cfaf0f47e3874bdf8f28f3fcb8fc13fd9a`, server 8.4.13, TLS |
+| Runner | GitHub ubuntu-24.04, x86_64 (checked), no emulation |
+
+| Check (Linux x86_64) | Result |
+|---|---|
+| LICENSE in the unpacked SDK crates of the directory source the consumer's Cargo reads (`okkama-ext-abi`, `okkama-ext-macros`, `okkama-ext` 0.1.0), compared with `LICENSE` at the commit (sha256 `3972dc97…`) and listed in each `.cargo-checksum.json` | present, equal |
+| Independent Blade project of both README examples under `env -i` with empty HOME and CARGO_HOME (only the released Okkama, the toolchain's bin directory and system tools on PATH): `blade sync`, `blade build` (`cargo build --release --locked`), `blade run`, output compared, `--no-native` refuses | pass; nothing downloaded into CARGO_HOME |
+| Library: ELF 64-bit x86-64, `okkama ext declare` matches `src/native.ok` | pass |
+| `tests/live.ok` against MySQL 8.4 | 15/15 |
+| `tests/live.ok` with `OKKAMA_EXT_CHECK=1` | 15/15 |
+| Rust core (fmt, clippy, unit, integration against MySQL 8.4); Okkama modules with 0.7.3 | pass |
+
+The same packaging, the `env -i` Blade smoke of both examples and `tests/live.ok` (15/15, with
+and without `OKKAMA_EXT_CHECK=1`) also passed on macOS arm64 with Okkama 0.7.3 against
+`mysql:8.4.13`, with the same three sha256.
+
+Before the release this is repeated only if the SDK archives change (another commit or other
+sha256) or the host is not the public 0.7.3: the workflow by hand with `sdk_candidate` and
+`sdk_crate_sha256` set to the final values.
+
 ### Repeat on the 0.7.4 SDK candidate, canonical packaging (2026-12-05)
 
 CI run [47442311475](https://github.com/Okkama-lang/okkama-mysql/actions/runs/47442311475), commit
