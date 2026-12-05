@@ -218,15 +218,11 @@ jobs:
           test "$(git -C .sdk-candidate-source rev-parse HEAD)" = "$SDK_CANDIDATE"
           # A packed crate with another sha256 than SDK_CRATE_SHA256 says fails the job.
           scripts/sdk-candidate.sh .sdk-candidate-source "$RUNNER_TEMP/sdk" $SDK_CRATE_SHA256
-          # The unpacked SDK crates the consumer's Cargo reads carry the
-          # repository's LICENSE at that commit, byte for byte.
-          git -C .sdk-candidate-source show HEAD:LICENSE > "$RUNNER_TEMP/okkama-LICENSE"
-          sha256sum "$RUNNER_TEMP/okkama-LICENSE"
-          for crate in okkama-ext-abi okkama-ext-macros okkama-ext; do
-            cmp "$RUNNER_TEMP/okkama-LICENSE" "$RUNNER_TEMP/sdk/crates/$crate-0.1.0/LICENSE"
-            grep -q '"LICENSE":' "$RUNNER_TEMP/sdk/crates/$crate-0.1.0/.cargo-checksum.json"
-            echo "$crate-0.1.0: LICENSE present in the unpacked crate, equal to the repository's"
-          done
+          # The unpacked SDK crates the consumer's Cargo reads are MIT OR Apache-2.0:
+          # LICENSE-MIT and LICENSE-APACHE byte for byte as tools/sdk/licenses at
+          # that commit, `license = "MIT OR Apache-2.0"` alone in the normalized
+          # Cargo.toml, no other licence or notice file, no GPL text.
+          scripts/sdk-licenses.sh .sdk-candidate-source "$RUNNER_TEMP/sdk"
           rm -rf .sdk-candidate-source
           echo "OKKAMA_SDK_CANDIDATE=$RUNNER_TEMP/sdk" >> "$GITHUB_ENV"
       - name: Start MySQL 8.4 with TLS and test data (pinned image)

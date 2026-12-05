@@ -402,7 +402,10 @@ The test settings are `MYSQL_TEST_HOST`, `MYSQL_TEST_PORT` (33061), `MYSQL_TEST_
   the workflow, or both inputs `sdk_candidate` and `sdk_crate_sha256` of a manual run (a commit
   without the sha256 of all three crates, or sha256 without a commit, fails). The job
   sparse-checks out that commit, packs the SDK with `scripts/sdk-candidate.sh` through Okkama's
-  `tools/sdk/check.py` packaging stage and requires each packed crate to have its sha256. With no
+  `tools/sdk/check.py` packaging stage and requires each packed crate to have its sha256; then
+  `scripts/sdk-licenses.sh` requires each unpacked SDK crate to hold LICENSE-MIT and LICENSE-APACHE
+  byte for byte as that commit's `tools/sdk/licenses`, `license = "MIT OR Apache-2.0"` alone in its
+  normalized `Cargo.toml`, no other licence or notice file and no GPL text. With no
   candidate and no SDK on crates.io, the job **fails on
   purpose with `BLOCKED`**, so the end-to-end tests and the Blade build and run never show as
   green without having run.
@@ -419,7 +422,7 @@ candidate by commit.
 | `native/` | The cdylib: SDK glue only (`native/src/lib.rs`). |
 | `core/` | The adapter over mysql_async: sessions, operations, values, failures. It does not use the SDK. |
 | `tests/` | `live.ok`, test SQL, expected README output. |
-| `scripts/` | The test server, test certificates, the consumer smoke and README extraction. |
+| `scripts/` | The test server, test certificates, the consumer smoke, README extraction, the SDK candidate packing and its licence check. |
 | `docs/design.md` | Client choice, threading and cancellation design. |
 | `docs/verification.md` | What was run where, with results. |
 
