@@ -1,0 +1,596 @@
+module mysql/live;
+
+// End-to-end checks of the package against a real server (scripts/mysql-up.sh
+// or the CI service), through the released toolchain:
+//
+//     okkama run --ext native/target/release/libokkama_mysql.dylib tests/live.ok
+//
+// Settings: MYSQL_TEST_HOST, MYSQL_TEST_PORT, MYSQL_TEST_PASSWORD and
+// MYSQL_TEST_CERTS (the directory of scripts/test-certs.sh), with the local
+// test defaults. Every check prints one line; any failure ends the run with a
+// nonzero status.
+
+import "../src/mysql" take MysqlDatabase, MysqlCredentials, MysqlTls, MysqlTlsMode, MysqlOptions,
+    MysqlConnection, MysqlConnector, MysqlAcquiring, MysqlHealth;
+import "db/value" take DbInteger, DbText, DbBytes, DbDecimal, DbFloating, DbBoolean, DbNull;
+import "db/error" take DbFailure, DbFailureKind, DbOperation, DbBusy, DbClosed, TransactionEnded;
+import "db/transaction" take TransactionOptions, Isolation;
+import "db/statement" take Statement, Execution;
+import "db/row" take Row, RowsEnded;
+import "db/query" take NoRows, TooManyRows, QueryLimitExceeded;
+import "db/pool" take DbPool, DbPreparedPool, PoolOptions;
+import "math/decimal" take Decimal;
+import "crypto/secret" take SecretBytes;
+import "os/environment" take Environment;
+import "time/duration" take Duration;
+import "time/clock" take SystemClock, MonotonicInstant;
+import "async/timeout" take Within, TimedOut;
+import "async/scope" take FutureGroup;
+import "io/stdout" take Stdout;
+
+hidden object Settings {
+    has host, password, certs is string;
+    has port is int;
+
+    Settings() {
+        let env = Environment();
+        host = env.maybe("MYSQL_TEST_HOST").text() else "127.0.0.1";
+        port = env.maybe("MYSQL_TEST_PORT").int() else 33061;
+        password = env.maybe("MYSQL_TEST_PASSWORD").text() else "okkama-test-only";
+        certs = env.maybe("MYSQL_TEST_CERTS").text() else ".test/certs";
+    }
+
+    database(user is string, tls is MysqlTls, options is MysqlOptions) is MysqlDatabase {
+        MysqlDatabase(
+            host: host,
+            port: port,
+            credentials: MysqlCredentials(user: user, password: SecretBytes(password)),
+            tls: tls,
+            options: options
+        );
+    }
+
+    plain(user is string) is MysqlDatabase {
+        self.database(
+            user,
+            MysqlTls(mode: MysqlTlsMode.disabled, authority: ""),
+            MysqlOptions("okkama_test")
+        );
+    }
+
+    authority(name is string) is string {
+        certs + "/" + name;
+    }
+}
+
+hidden object Elapsed {
+    has clock is SystemClock;
+    has started is MonotonicInstant;
+
+    Elapsed() {
+        let now = SystemClock();
+        clock = now;
+        started = now.monotonic_instant();
+    }
+
+    millis() is int {
+        int(clock.monotonic_instant().reading().minus(started.reading()).nanoseconds() / 1000000);
+    }
+}
+
+hidden object Report {
+    Report() {}
+
+    ok(name is string) is void {
+        Stdout().writeln("ok   " + name);
+    }
+}
+
+async main() is int {
+    let settings = Settings();
+    let report = Report();
+    let db = await settings.plain("okkama").connection();
+    defer db.close();
+
+    // A parameterized SELECT and column metadata.
+    let ada = await db.query(
+        "SELECT id, name, age, balance, CAST(balance AS CHAR) AS shown FROM people WHERE name = ?",
+        DbText("Ada")
+    ).one();
+    confirm ada.int("id") == 1 && ada.text("name") == "Ada" && ada.int("age") == 36;
+    confirm ada.decimal("balance") == Decimal(ada.text("shown"));
+    let reader = await db.reader(Statement("SELECT id, name FROM people ORDER BY id"));
+    let details = reader.details();
+    confirm details[0].declaration() == "bigint unsigned" && !details[0].nullable();
+    confirm details[1].original_table() == "people" && details[1].schema() == "okkama_test";
+    let first = await reader.row();
+    confirm first.int("id") == 1;
+    reader.close();
+    report.ok("parameterized select, column metadata, early close");
+
+    // NULL, exact integers and decimals, floats, text, binary, temporal.
+    let kinds = await db.query("SELECT * FROM kinds WHERE id = ?", DbInteger(1)).one();
+    confirm kinds.int("t_big") == -9223372036854775808;
+    confirm kinds.integer("t_big_u") == 18446744073709551615;
+    confirm kinds.int("t_int_u") == 4294967295 && kinds.int("t_tiny") == -128;
+    confirm kinds.flag("t_bool");
+    confirm kinds.int("t_bit") == 2561 && kinds.int("t_year") == 2155;
+    confirm kinds.decimal("t_decimal") ==
+        Decimal("-12345678901234567890123456789012345.12345678901234567890123456789");
+    confirm kinds.floating("t_float") == 1.5 && kinds.floating("t_double") == 2.718281828459045;
+    confirm kinds.text("t_varchar") == "Grüße, мир" && kinds.text("t_enum") == "green";
+    confirm kinds.text("t_set") == "a,c" && kinds.text("t_json") == "{\"k\": [1, 2.5, null]}";
+    confirm kinds.bytes("t_varbinary") == [222.byte(), 173.byte(), 190.byte(), 239.byte()];
+    confirm kinds.bytes("t_binary") == [0.byte(), 255.byte(), 16.byte(), 171.byte()];
+    confirm kinds.text("t_date") == "2024-02-29" && kinds.text("t_time") == "-838:59:59.000000";
+    confirm kinds.text("t_datetime") == "9999-12-31 23:59:59.999999";
+    confirm kinds.text("t_timestamp") == "2038-01-19 03:14:07.123";
+    let empty = await db.query("SELECT * FROM kinds WHERE id = ?", DbInteger(2)).one();
+    confirm (empty.maybe("t_big_u").integer() else -1) == -1;
+    confirm (empty.maybe("t_text").text() else "none") == "none";
+    report.ok(
+        "types: integers to 64-bit unsigned, decimal(65,30), float, text, binary, temporal, NULL"
+    );
+
+    // Values bound exactly, including NULL and text that looks like SQL.
+    let echoed = await db.query(
+        "SELECT ? AS a, ? AS b, CAST(? AS DECIMAL(65,0)) AS c, CAST(? AS DECIMAL(30,10)) AS d, ? AS e, CAST(? AS BINARY) AS f, ? AS g, ? AS h",
+        DbInteger(18446744073709551615),
+        DbText("x'; DROP TABLE people; --"),
+        DbInteger(123456789012345678901234567890),
+        DbDecimal(Decimal("-1.5000000001")),
+        DbFloating(0.25),
+        DbBytes([0.byte(), 255.byte()]),
+        DbBoolean(true),
+        DbNull()
+    ).one();
+    confirm echoed.integer("a") == 18446744073709551615
+        && echoed.text("b") == "x'; DROP TABLE people; --";
+    confirm echoed.decimal("c") == Decimal("123456789012345678901234567890");
+    confirm echoed.decimal("d") == Decimal("-1.5000000001") && echoed.floating("e") == 0.25;
+    confirm echoed.bytes("f") == [0.byte(), 255.byte()] && echoed.int("g") == 1;
+    let absent = match echoed.presence("h").cell() {
+        case Presence.none: true;
+        else {
+            false;
+        }
+    };
+    confirm absent;
+    report.ok("parameters: unsigned 64-bit, big integers, decimals, bytes, booleans, NULL");
+
+    // Affected rows, last insert id, transactions.
+    await db.execution(
+        "CREATE TEMPORARY TABLE notes (id INT AUTO_INCREMENT PRIMARY KEY, body VARCHAR(20) UNIQUE)"
+    );
+    let added = await db.outcome(
+        "INSERT INTO notes (body) VALUES (?), (?)",
+        DbText("a"),
+        DbText("b")
+    );
+    confirm added.affected() == 2 && (added.inserted_id() else 0) == 1;
+    let changed = await db.execution("UPDATE notes SET body = CONCAT(body, '!')");
+    confirm changed.affected_rows() == 2;
+    let change = await db.transaction(
+        TransactionOptions(isolation: Isolation.serializable, read_only: false, deferrable: false)
+    );
+    await change.execution("INSERT INTO notes (body) VALUES (?)", DbText("rolled"));
+    await change.rollback();
+    confirm !change.active();
+    let ended = try {
+        await change.execution("DO 1");
+        false;
+    }
+    catch failure is TransactionEnded {
+        true;
+    };
+    confirm ended;
+    let kept = await db.transaction(TransactionOptions());
+    await kept.execution("INSERT INTO notes (body) VALUES (?)", DbText("kept"));
+    await kept.commit();
+    confirm (await db.query("SELECT COUNT(*) AS n FROM notes").one()).int("n") == 3;
+    // A transaction dropped without commit is rolled back before the next statement.
+    await Abandoner(db: db).run();
+    confirm (await db.query("SELECT COUNT(*) AS n FROM notes").one()).int("n") == 3;
+    confirm !db.in_transaction();
+    report.ok(
+        "affected rows, insert id, commit, rollback, TransactionEnded, abandoned transaction rolled back"
+    );
+
+    // Structured errors with SQLSTATE.
+    let duplicate = try {
+        await db.execution("INSERT INTO notes (body) VALUES (?)", DbText("kept"));
+        "";
+    }
+    catch DbFailure.detailed(kind, operation, code, message) {
+        confirm kind == DbFailureKind.constraint && operation == DbOperation.executing;
+        confirm message.contains("1062") && !message.contains("kept");
+        code;
+    };
+    confirm duplicate == "23000";
+    let syntax = try {
+        await db.execution("SELEC 1");
+        "";
+    }
+    catch DbFailure.detailed(kind, _, code, _) {
+        confirm kind == DbFailureKind.syntax;
+        code;
+    };
+    confirm syntax == "42000";
+    let reader_only = await settings.plain("okkama_ro").connection();
+    defer reader_only.close();
+    let denied = try {
+        await reader_only.execution("DELETE FROM people");
+        false;
+    }
+    catch DbFailure.detailed(kind, _, code, _) {
+        kind == DbFailureKind.permission && code == "42000";
+    };
+    confirm denied;
+    let missing = try {
+        await db.query("SELECT id FROM people WHERE id = ?", DbInteger(99)).one();
+        false;
+    }
+    catch failure is NoRows {
+        true;
+    };
+    confirm missing;
+    report.ok("errors: constraint 23000, syntax 42000, permission 42000, NoRows");
+
+    // Prepared statements.
+    let named = await db.statement("SELECT name FROM people WHERE id = ?");
+    confirm named.parameters() == 1;
+    let rows = await named.rows(DbInteger(2));
+    confirm (await rows.row()).text("name") == "Grace";
+    rows.close();
+    let insert = await db.statement("INSERT INTO notes (body) VALUES (?)");
+    for ["p1", "p2", "p3"] -> body {
+        await insert.execution(DbText(body));
+    }
+    insert.close();
+    confirm insert.closed();
+    confirm (await db.query("SELECT COUNT(*) AS n FROM notes WHERE body LIKE 'p%'").one())
+        .int("n") == 3;
+    let all = await db.query("SELECT id FROM people ORDER BY id").all(10);
+    confirm all.size() == 3;
+    let too_many = try {
+        await db.query("SELECT id FROM people").one();
+        false;
+    }
+    catch failure is TooManyRows {
+        true;
+    };
+    let over_limit = try {
+        await db.query("SELECT id FROM people").all(2);
+        false;
+    }
+    catch failure is QueryLimitExceeded {
+        true;
+    };
+    confirm too_many && over_limit;
+    let through = await db.rows(Statement("SELECT id FROM people WHERE id < ?", [DbInteger(3)]));
+    await through.row();
+    await through.row();
+    let finished = try {
+        await through.row();
+        false;
+    }
+    catch failure is RowsEnded {
+        true;
+    };
+    confirm finished;
+    report.ok("prepared statements, Query.all, TooManyRows, QueryLimitExceeded, RowsEnded");
+
+    // A busy connection: an open row reader blocks other work.
+    let open = await db.rows(Statement("SELECT id FROM people"));
+    let busy = try {
+        await db.execution("DO 1");
+        false;
+    }
+    catch failure is DbBusy {
+        true;
+    };
+    open.close();
+    confirm busy;
+    report.ok("DbBusy while a row reader is open");
+
+    // TLS with certificate verification.
+    let secure = await settings.database(
+        "okkama_tls",
+        MysqlTls(authority: settings.authority("ca.pem")),
+        MysqlOptions("okkama_test")
+    ).connection();
+    defer secure.close();
+    let cipher = await secure.query("SHOW SESSION STATUS LIKE 'Ssl_version'").one();
+    confirm cipher.text("Value").starts_with("TLSv1.");
+    let untrusted = try {
+        await settings.database(
+            "okkama_tls",
+            MysqlTls(authority: settings.authority("other-ca.pem")),
+            MysqlOptions("okkama_test")
+        ).connection();
+        "";
+    }
+    catch DbFailure.detailed(kind, operation, code, _) {
+        confirm kind == DbFailureKind.connection && operation == DbOperation.connecting;
+        code;
+    };
+    confirm untrusted == "MYSQL_TLS_CERTIFICATE";
+    let plain_refused = try {
+        await settings.plain("okkama_tls").connection();
+        false;
+    }
+    catch DbFailure.detailed(kind, _, _, _) {
+        kind == DbFailureKind.permission;
+    };
+    confirm plain_refused;
+    report.ok(
+        "TLS: verified handshake, untrusted CA refused, REQUIRE SSL account refused over TCP"
+    );
+
+    // Cancellation: the caller is released quickly, the server stops.
+    let watcher = await settings.plain("okkama").connection();
+    defer watcher.close();
+    let sleeper = await settings.plain("okkama").connection();
+    defer sleeper.close();
+    let clock = SystemClock();
+    let elapsed = Elapsed();
+    let limited is Within<Execution> = Within(
+        origin: sleeper.execution("SELECT SLEEP(20)"),
+        limit: Duration(seconds: 3 / 10),
+        clock: clock
+    );
+    let timed_out = try {
+        await limited.outcome();
+        false;
+    }
+    catch failure is TimedOut {
+        true;
+    };
+    let released = elapsed.millis();
+    confirm timed_out && released < 1500;
+    // KILL QUERY runs in the background after the caller is released; the
+    // statement is gone from the server within the interrupt grace.
+    let stopped = Elapsed();
+    loop {
+        let running = await watcher.query(
+            "SELECT COUNT(*) AS n FROM information_schema.PROCESSLIST WHERE ID = ? AND INFO LIKE 'SELECT SLEEP%'",
+            DbInteger(sleeper.thread_id())
+        ).one();
+        last if running.int("n") == 0;
+        confirm stopped.millis() < 2500;
+        await Pause(millis: 50).run();
+    }
+    confirm (await sleeper.query("SELECT 7 AS n").one()).int("n") == 7;
+    confirm sleeper.interrupts() == 1;
+    report.ok(
+        "cancellation: released in " + released.string() + " ms, server stopped within " +
+            stopped.millis().string() + " ms (KILL QUERY), connection reusable"
+    );
+
+    // A row() cancelled while it fetches closes the reader: the next row()
+    // throws DbClosed instead of going on after rows the fetch took.
+    // The first batch (256 rows) comes at once, the next one slowly. Rows of
+    // 1 KB fill the server's network buffer, so the fast ones are sent early.
+    let slow_reader = await sleeper.reader(
+        Statement(
+            "WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 340) " +
+                "SELECT n, REPEAT('x', 1000) AS pad, IF(n > 300, SLEEP(1), 0) AS s FROM seq"
+        )
+    );
+    for 0..256 -> _ {
+        await slow_reader.row();
+    }
+    let fetching is Within<Row> = Within(
+        origin: slow_reader.row(),
+        limit: Duration(seconds: 3 / 10),
+        clock: clock
+    );
+    let fetch_timed_out = try {
+        await fetching.outcome();
+        false;
+    }
+    catch failure is TimedOut {
+        true;
+    };
+    confirm fetch_timed_out && slow_reader.closed();
+    let after_cancel = try {
+        await slow_reader.row();
+        "row";
+    }
+    catch failure is DbClosed {
+        "closed";
+    }
+    catch failure is RowsEnded {
+        "ended";
+    };
+    confirm after_cancel == "closed";
+    confirm (await sleeper.query("SELECT 9 AS n").one()).int("n") == 9;
+    report.ok("cancelled row(): reader closed, next row() is DbClosed, connection reusable");
+
+    // The statement timeout option.
+    let bounded = await settings.database(
+        "okkama",
+        MysqlTls(mode: MysqlTlsMode.disabled, authority: ""),
+        MysqlOptions(
+            database: "okkama_test",
+            connect_timeout: Duration(seconds: 5.rat()),
+            statement_timeout: Duration(seconds: 3 / 10),
+            interrupt_grace: Duration(seconds: 2.rat()),
+            close_timeout: Duration(seconds: 2.rat()),
+            batch: 64,
+            statement_cache: 16
+        )
+    ).connection();
+    defer bounded.close();
+    let slow = try {
+        await bounded.execution("SELECT 1 FROM people WHERE id = 1 AND SLEEP(10)");
+        "";
+    }
+    catch DbFailure.detailed(kind, _, code, _) {
+        confirm kind == DbFailureKind.timeout;
+        code;
+    };
+    confirm slow == "MYSQL_TIMEOUT";
+    confirm (await bounded.query("SELECT 8 AS n").one()).int("n") == 8;
+    report.ok("statement timeout: MYSQL_TIMEOUT, connection reusable");
+
+    // Concurrent Okkama tasks, each on its own connection.
+    let started = Elapsed();
+    let group is FutureGroup<int> = FutureGroup();
+    let jobs = [1, 2, 3, 4].map() -> number {
+        let job = Napper(database: settings.plain("okkama"), number: number).run();
+        group.start(job);
+        job;
+    };
+    await group.wait();
+    let total = jobs.map() -> job {
+        await job;
+    }.reduce(0) -> sum, value {
+        sum + value;
+    };
+    confirm total == 10 && started.millis() < 1800;
+    report.ok("four concurrent tasks with SLEEP(0.5) each in " + started.millis().string() + " ms");
+
+    // A portable pool over MysqlConnector.
+    let portable = DbPool(
+        origin: MysqlConnector(settings.plain("okkama")),
+        options: PoolOptions(
+            minimum: 1,
+            maximum: 4,
+            idle_timeout: Duration(seconds: 60.rat()),
+            lifetime: Duration(seconds: 600.rat()),
+            acquisition_timeout: Duration(seconds: 2.rat())
+        ),
+        clock: SystemClock()
+    );
+    defer portable.close();
+    let lease = await portable.connection();
+    confirm (await lease.query("SELECT COUNT(*) AS n FROM people").one()).int("n") == 3;
+    lease.close();
+    report.ok("DbPool over MysqlConnector");
+
+    // Pool: overload and recovery.
+    let pool = DbPreparedPool(
+        origin: MysqlAcquiring(settings.plain("okkama")),
+        options: PoolOptions(
+            minimum: 0,
+            maximum: 2,
+            idle_timeout: Duration(seconds: 60.rat()),
+            lifetime: Duration(seconds: 600.rat()),
+            acquisition_timeout: Duration(seconds: 1 / 2)
+        ),
+        clock: SystemClock(),
+        health: MysqlHealth()
+    );
+    defer pool.close();
+    let one = await pool.connection();
+    let two = await pool.connection();
+    let overloaded = try {
+        await pool.connection();
+        false;
+    }
+    catch failure is Error {
+        true;
+    };
+    confirm overloaded;
+    let victim = (await one.query("SELECT CONNECTION_ID() AS id").one()).int("id");
+    await watcher.execution("KILL CONNECTION " + victim.string());
+    one.close();
+    two.close();
+    let again = await pool.connection();
+    let alive = await again.query("SELECT 1 AS n").one();
+    confirm alive.int("n") == 1;
+    let prepared = await again.prepared("SELECT name FROM people WHERE id = ?");
+    let grace = await prepared.rows(DbInteger(2));
+    confirm (await grace.row()).text("name") == "Grace";
+    grace.close();
+    again.close();
+    report.ok(
+        "pool: overload refused after 0.5 s, killed connection replaced, prepared through the pool"
+    );
+
+    // Bounded close.
+    let closing = await settings.plain("okkama").connection();
+    let pending = closing.execution("SELECT 1 FROM people WHERE id = 1 AND SLEEP(30)");
+    let waiter is FutureGroup<int> = FutureGroup();
+    let parked = Parker(origin: pending).run();
+    waiter.start(parked);
+    let closed_at = Elapsed();
+    await Pause(millis: 200).run();
+    closing.close();
+    confirm await closing.settled();
+    confirm closed_at.millis() < 5000;
+    await waiter.wait();
+    confirm (await parked) == 1;
+    let refused = try {
+        await closing.execution("DO 1");
+        false;
+    }
+    catch failure is DbClosed {
+        true;
+    };
+    confirm refused;
+    report.ok("close: running statement interrupted, settled in " + closed_at.millis().string() +
+        " ms, DbClosed after");
+    0;
+}
+
+hidden object Abandoner {
+    has db is MysqlConnection;
+
+    Abandoner(db is MysqlConnection) {
+        self.db = db;
+    }
+
+    async run() is void {
+        let open = await db.transaction(TransactionOptions());
+        await open.execution("INSERT INTO notes (body) VALUES (?)", DbText("dropped"));
+    }
+}
+
+hidden object Napper {
+    has database is MysqlDatabase;
+    has number is int;
+
+    Napper(database is MysqlDatabase, number is int) {
+        self.database = database;
+        self.number = number;
+    }
+
+    async run() is int {
+        let db = await database.connection();
+        defer db.close();
+        await db.execution("DO SLEEP(0.5)");
+        (await db.query("SELECT ? AS n", DbInteger(number)).one()).int("n");
+    }
+}
+
+hidden object Parker {
+    has origin is Future<Execution>;
+
+    Parker(origin is Future<Execution>) {
+        self.origin = origin;
+    }
+
+    async run() is int {
+        try {
+            await origin;
+            0;
+        }
+        catch failure is DbClosed {
+            1;
+        }
+    }
+}
+
+hidden object Pause {
+    has millis is int;
+
+    Pause(millis is int) {
+        self.millis = millis;
+    }
+
+    async run() is void {
+        await SystemClock().wait(Duration(seconds: millis / 1000));
+    }
+}

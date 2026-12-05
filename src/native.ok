@@ -1,0 +1,192 @@
+module mysql/native;
+
+// The native extension of okkama-mysql (ABI 1). Use the wrapper module mysql;
+// these declarations match the Rust exports in native/src/lib.rs.
+
+// An open MySQL connection; MysqlConnection owns and releases it.
+native object Session;
+
+// A running or finished operation; MysqlWork waits for it in slices and releases it.
+native object Pending;
+
+// The streamed rows of one result; MysqlRows owns it.
+native object Cursor;
+
+// A server-side prepared statement; MysqlPrepared owns it.
+native object Statement;
+
+// One fetched batch of rows, flattened row by row; MysqlBatch owns it.
+native object Batch;
+
+// Starts connecting with settings (host, port, user, database, tls, ca_file, client_certificate, client_key, *_ms timeouts, statement_cache) and the UTF-8 password; MYSQL_OPTIONS on bad settings.
+native connect(settings is %string:string, password is @byte) is Pending;
+
+// Waits at most millis (0..10000) on the blocking pool; true once the operation finished.
+native async wait(operation is Pending, millis is int) is bool;
+
+// [] after success or while running, else kind, operation, code, MySQL error number and message.
+native failure(operation is Pending) is @string;
+
+// Interrupts the operation: KILL QUERY for a running statement, then the connection is dropped if it does not stop in time.
+native cancel(operation is Pending) is void;
+
+// Releases the operation; one still running is cancelled.
+native release_pending(operation is Pending) is void;
+
+// The connection of a finished connect.
+native take_session(operation is Pending) is Session;
+
+// Affected rows, last insert id (-1 for none) and warnings of a finished statement.
+native take_execution(operation is Pending) is @int;
+
+// The cursor of a finished query.
+native take_cursor(operation is Pending) is Cursor;
+
+// The statement of a finished prepare.
+native take_statement(operation is Pending) is Statement;
+
+// The batch of a finished fetch; an empty batch ends the rows.
+native take_batch(operation is Pending) is Batch;
+
+// The answer of a finished settle, or true for an operation without a value.
+native take_flag(operation is Pending) is bool;
+
+// Starts a statement that returns no rows; values as parallel arrays with kinds 0 NULL, 1 integer, 2 float, 3 text, 4 bytes.
+native run(
+    session is Session,
+    sql is string,
+    kinds is @int,
+    integers is @int,
+    floats is @float,
+    texts is @string,
+    blobs is @@byte
+) is Pending;
+
+// Starts a statement that returns rows, fetched batch rows at a time; busy while another cursor is open.
+native query(
+    session is Session,
+    sql is string,
+    kinds is @int,
+    integers is @int,
+    floats is @float,
+    texts is @string,
+    blobs is @@byte,
+    batch is int
+) is Pending;
+
+// Starts preparing sql.
+native prepare(session is Session, sql is string) is Pending;
+
+// Starts a transaction: isolation 0 server default, 1 read uncommitted, 2 read committed, 3 repeatable read, 4 serializable.
+native begin(session is Session, isolation_level is int, read_only is bool) is Pending;
+
+// Starts COMMIT (true) or ROLLBACK (false).
+native finish(session is Session, commit is bool) is Pending;
+
+// Marks an open transaction to be rolled back before the next operation.
+native abandon(session is Session) is void;
+
+// Starts COM_PING.
+native ping(session is Session) is Pending;
+
+// Closes: running work is interrupted, then QUIT, bounded by the close timeout.
+native close(session is Session) is void;
+
+// Starts waiting for close to finish.
+native settle(session is Session) is Pending;
+
+// Whether close was called.
+native session_closed(session is Session) is bool;
+
+// The server's connection id.
+native session_thread(session is Session) is int;
+
+// The server version from the handshake.
+native session_version(session is Session) is string;
+
+// How many times KILL QUERY was sent for this connection.
+native session_interrupts(session is Session) is int;
+
+// Whether a transaction is open.
+native session_in_transaction(session is Session) is bool;
+
+// Releases the host reference; running operations keep their own.
+native release_session(session is Session) is void;
+
+// Starts the statement for no rows; values as for run.
+native statement_execute(
+    statement is Statement,
+    kinds is @int,
+    integers is @int,
+    floats is @float,
+    texts is @string,
+    blobs is @@byte
+) is Pending;
+
+// Starts the statement for rows; values as for run.
+native statement_query(
+    statement is Statement,
+    kinds is @int,
+    integers is @int,
+    floats is @float,
+    texts is @string,
+    blobs is @@byte,
+    batch is int
+) is Pending;
+
+// How many placeholders it has.
+native statement_parameters(statement is Statement) is int;
+
+// Whether it or its connection was closed.
+native statement_closed(statement is Statement) is bool;
+
+// Releases it on the server after running work.
+native statement_close(statement is Statement) is void;
+
+// Releases the host reference.
+native release_statement(statement is Statement) is void;
+
+// Starts fetching the next batch.
+native fetch(cursor is Cursor) is Pending;
+
+// Stops reading; the rest is dropped in the background, KILL QUERY after 200 ms.
+native cursor_close(cursor is Cursor) is void;
+
+// Whether it was closed.
+native cursor_closed(cursor is Cursor) is bool;
+
+// Whether the last batch was taken.
+native cursor_ended(cursor is Cursor) is bool;
+
+// Six texts per column: name, declaration, original name, table, original table, schema.
+native cursor_texts(cursor is Cursor) is @string;
+
+// Five numbers per column: type code, flags, collation, decimals, length.
+native cursor_numbers(cursor is Cursor) is @int;
+
+// Releases the host reference; an unread result is dropped.
+native release_cursor(cursor is Cursor) is void;
+
+// Rows in the batch.
+native batch_rows(batch is Batch) is int;
+
+// Per cell: 0 NULL, 1 integer, 2 float, 3 decimal, 4 text, 5 bytes, 6 temporal text.
+native batch_kinds(batch is Batch) is @int;
+
+// Per cell: its index in the array of its kind.
+native batch_slots(batch is Batch) is @int;
+
+// The integer cells.
+native batch_integers(batch is Batch) is @int;
+
+// The float cells.
+native batch_floats(batch is Batch) is @float;
+
+// The decimal, text and temporal cells.
+native batch_texts(batch is Batch) is @string;
+
+// The byte cells.
+native batch_blobs(batch is Batch) is @@byte;
+
+// Releases the batch.
+native release_batch(batch is Batch) is void;

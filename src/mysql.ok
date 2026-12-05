@@ -1,0 +1,1334 @@
+module mysql;
+
+// MySQL driver for Okkama, over a native extension (mysql/native) that wraps
+// the Rust client mysql_async. It speaks Okkama's portable db roles, so code
+// written against DbConnection, DbPool and Query runs on it unchanged.
+//
+//     let database = MysqlDatabase(
+//         host: "db.internal",
+//         port: 3306,
+//         credentials: MysqlCredentials(user: "app", password: SecretBytes("secret")),
+//         tls: MysqlTls(authority: "/etc/ssl/db-ca.pem"),
+//         options: MysqlOptions("shop"));
+//     let db = await database.connection();
+//     defer await db.settled();
+//     defer db.close();
+//     let row = await db.query("SELECT name FROM users WHERE id = ?", DbInteger(7)).one();
+//
+// Placeholders are MySQL's own `?`. A statement with values is prepared and
+// run through the binary protocol, so values never become SQL text; a
+// statement without values runs through the text protocol (any statement,
+// but `?` is then not a placeholder).
+//
+// Values: integers of every width (signed and unsigned 64-bit, exact) come
+// back as DbInteger, also BIT and YEAR; DECIMAL as DbDecimal, exact; FLOAT and
+// DOUBLE as DbFloating; CHAR, VARCHAR, TEXT, ENUM, SET and JSON as DbText;
+// BINARY, VARBINARY, BLOB, GEOMETRY and VECTOR as DbBytes; DATE, TIME,
+// DATETIME and TIMESTAMP as DbText in MySQL's format ("2024-02-29",
+// "-838:59:59.000000", "2024-02-29 13:45:00.123"). Column.declaration() is
+// the SQL type ("bigint unsigned", "decimal(20,4)", "varchar"), and
+// MysqlRows.details() gives everything else the server describes.
+//
+// Every operation can be cancelled and bounded by MysqlOptions'
+// statement_timeout. The caller is released within 50 ms; the statement is
+// then stopped on the server with KILL QUERY sent on a separate connection,
+// and when it does not stop within interrupt_grace the connection is dropped
+// instead. close() is bounded the same way. Failures are DbFailure with the
+// server's SQLSTATE as code and a message naming the MySQL error number; the
+// server's own text is never forwarded, since it quotes values.
+
+import "native" as wire;
+import "db/connection" take DbConnection, DbExecuting, DbConnecting;
+import "db/prepared" take DbPreparing, PreparedStatement, DbPreparedOpening, DbPreparedTransaction;
+import "db/acquisition" take DbAcquiring, DbAcquisition;
+import "db/transaction" take Transaction, TransactionOptions, Isolation;
+import "db/statement" take Statement, Execution;
+import "db/query" take Query;
+import "db/row" take Row, Column, RowReading, RowsEnded, DbQuery;
+import "db/value" take DbValue, DbValueWriting, DbNull, DbBoolean, DbInteger, DbFloating, DbDecimal,
+    DbText, DbBytes;
+import "db/error" take DbFailure, DbFailureKind, DbOperation, DbClosed, DbBusy, TransactionEnded,
+    IndeterminateCommit;
+import "db/pool" take DbChecking;
+import "crypto/secret" take SecretBytes;
+import "collections/sequence" take Sequencing;
+import "math/decimal" take Decimal;
+import "time/duration" take Duration;
+import "async/atomic" take Atomic;
+import "io/stream" take Closing;
+
+// How the connection is protected.
+enum MysqlTlsMode = (
+    // Plain TCP; passwords then use caching_sha2_password's RSA exchange.
+    disabled,
+    // TLS; the certificate chain must lead to a trusted root.
+    verify_ca,
+    // TLS; chain and host name (or IP address) are both verified.
+    verify_identity
+);
+
+// TLS settings: the mode, the trusted roots and an optional client
+// certificate. There is no mode without verification.
+object MysqlTls {
+    has mode is MysqlTlsMode;
+    has authority, certificate, key is string;
+
+    // verify_identity against the bundled Mozilla roots.
+    MysqlTls() {
+        mode = MysqlTlsMode.verify_identity;
+        authority = "";
+        certificate = "";
+        key = "";
+    }
+
+    // verify_identity against the roots in the PEM file authority.
+    MysqlTls(authority is string) {
+        mode = MysqlTlsMode.verify_identity;
+        self.authority = authority;
+        certificate = "";
+        key = "";
+    }
+
+    // mode with the roots in authority ("" for the bundled roots).
+    MysqlTls(mode is MysqlTlsMode, authority is string) {
+        self.mode = mode;
+        self.authority = authority;
+        certificate = "";
+        key = "";
+    }
+
+    // mode and roots, authenticating with the PEM certificate chain and key.
+    MysqlTls(mode is MysqlTlsMode, authority is string, certificate is string, key is string) {
+        confirm mode != MysqlTlsMode.disabled
+            else throw InvalidMysqlOptions.because("a client certificate needs TLS");
+        confirm certificate != "" && key != ""
+            else throw InvalidMysqlOptions.because("a client certificate needs its key");
+        self.mode = mode;
+        self.authority = authority;
+        self.certificate = certificate;
+        self.key = key;
+    }
+
+    // The mode.
+    mode() is MysqlTlsMode {
+        mode;
+    }
+
+    // The settings the native side takes.
+    settings() is %string:string {
+        let name = match mode {
+            case MysqlTlsMode.disabled: "disabled";
+            case MysqlTlsMode.verify_ca: "verify_ca";
+            case MysqlTlsMode.verify_identity: "verify_identity";
+        };
+        [
+            "tls": name,
+            "ca_file": authority,
+            "client_certificate": certificate,
+            "client_key": key
+        ];
+    }
+}
+
+// The user and, when the account has one, the password.
+object MysqlCredentials {
+    has user is string;
+    has password is @SecretBytes;
+
+    // user without a password.
+    MysqlCredentials(user is string) {
+        confirm user != "" else throw InvalidMysqlOptions.because("user must be nonempty");
+        self.user = user;
+        password = [];
+    }
+
+    // user with password.
+    MysqlCredentials(user is string, password is SecretBytes) {
+        confirm user != "" else throw InvalidMysqlOptions.because("user must be nonempty");
+        self.user = user;
+        self.password = [password];
+    }
+
+    // The user.
+    user() is string {
+        user;
+    }
+
+    // The password, when there is one.
+    password() is @SecretBytes {
+        password;
+    }
+}
+
+// The database and the driver's limits.
+object MysqlOptions {
+    has database is string;
+    has connect, statement, grace, closing is Duration;
+    has batch, statements is int;
+
+    // database ("" for none); 10 s to connect, no statement timeout, 2 s
+    // interrupt grace and close bound, 256 rows per batch, 64 cached
+    // statements.
+    MysqlOptions(database is string) {
+        self.database = database;
+        connect = Duration(seconds: 10.rat());
+        statement = Duration(seconds: 0.rat());
+        grace = Duration(seconds: 2.rat());
+        closing = Duration(seconds: 2.rat());
+        batch = 256;
+        statements = 64;
+    }
+
+    // The options as given; a zero statement_timeout means none.
+    // InvalidMysqlOptions for negative durations, a batch outside 1..65536 or
+    // a statement cache outside 0..1024.
+    MysqlOptions(
+        database is string,
+        connect_timeout is Duration,
+        statement_timeout is Duration,
+        interrupt_grace is Duration,
+        close_timeout is Duration,
+        batch is int,
+        statement_cache is int
+    ) {
+        confirm connect_timeout::Span::seconds > 0.rat()
+            && statement_timeout::Span::seconds >= 0.rat()
+            && interrupt_grace::Span::seconds > 0.rat()
+            && close_timeout::Span::seconds > 0.rat()
+            else throw InvalidMysqlOptions.because(
+                "timeouts must be positive (statement_timeout may be 0)"
+            );
+        confirm batch >= 1 && batch <= 65536
+            else throw InvalidMysqlOptions.because("batch must be 1..65536 rows");
+        confirm statement_cache >= 0 && statement_cache <= 1024
+            else throw InvalidMysqlOptions.because("statement_cache must be 0..1024");
+        self.database = database;
+        connect = connect_timeout;
+        statement = statement_timeout;
+        grace = interrupt_grace;
+        closing = close_timeout;
+        self.batch = batch;
+        statements = statement_cache;
+    }
+
+    // The database, timeouts, rows per batch and cached statements.
+    cap Settings {
+        // The database; "" for none.
+        database is string {
+            database;
+        }
+
+        // How long connecting may take.
+        connect_timeout is Duration {
+            connect;
+        }
+
+        // How long one statement may run; 0 for no limit.
+        statement_timeout is Duration {
+            statement;
+        }
+
+        // How long an interrupted statement may take to stop before the connection is dropped.
+        interrupt_grace is Duration {
+            grace;
+        }
+
+        // How long QUIT may take on close.
+        close_timeout is Duration {
+            closing;
+        }
+
+        // Rows fetched per round.
+        batch is int {
+            batch;
+        }
+
+        // Statements kept prepared per connection for SQL with values; with 0,
+        // each one is prepared for its use and closed after it ran.
+        statement_cache is int {
+            statements;
+        }
+    }
+
+    // The settings the native side takes.
+    settings() is %string:string {
+        [
+            "database": database,
+            "connect_timeout_ms": MysqlMillis(connect).string(),
+            "statement_timeout_ms": MysqlMillis(statement).string(),
+            "interrupt_grace_ms": MysqlMillis(grace).string(),
+            "close_timeout_ms": MysqlMillis(closing).string(),
+            "statement_cache": statements.string()
+        ];
+    }
+}
+
+hidden object MysqlMillis {
+    has origin is Duration;
+
+    MysqlMillis(origin is Duration) {
+        self.origin = origin;
+    }
+
+    string() is string {
+        int(origin.nanoseconds() / 1000000).string();
+    }
+}
+
+// A MySQL server: where it is, who connects, how.
+object MysqlDatabase {
+    has host is string;
+    has port is int;
+    has credentials is MysqlCredentials;
+    has tls is MysqlTls;
+    has options is MysqlOptions;
+
+    // The server at host:port.
+    MysqlDatabase(
+        host is string,
+        port is int,
+        credentials is MysqlCredentials,
+        tls is MysqlTls,
+        options is MysqlOptions
+    ) {
+        confirm host != "" else throw InvalidMysqlOptions.because("host must be nonempty");
+        confirm port >= 1 && port <= 65535
+            else throw InvalidMysqlOptions.because("port must be 1..65535");
+        self.host = host;
+        self.port = port;
+        self.credentials = credentials;
+        self.tls = tls;
+        self.options = options;
+    }
+
+    // The options.
+    options() is MysqlOptions {
+        options;
+    }
+
+    // A new connection; DbFailure (connection, permission, timeout...) when
+    // it cannot be opened.
+    async connection() is MysqlConnection {
+        let settings = options.settings() + tls.settings() + [
+            "host": host,
+            "port": port.string(),
+            "user": credentials.user()
+        ];
+        let secret is @byte = if credentials.password().size() == 1 {
+            credentials.password()[0].export_bytes();
+        }
+        else {
+            [];
+        };
+        let work = MysqlWork(wire.connect(settings, secret));
+        await work.done();
+        MysqlConnection(session: wire.take_session(work.state()), batch: options::Settings::batch);
+    }
+}
+
+// Connections as a portable DbConnecting, for DbPool.
+object MysqlConnector does DbConnecting {
+    has origin is MysqlDatabase;
+
+    // Connects to origin.
+    MysqlConnector(origin is MysqlDatabase) {
+        self.origin = origin;
+    }
+
+    // A new connection.
+    async connection() is DbConnection {
+        await origin.connection();
+    }
+}
+
+// Connections with preparation and preparing transactions, for DbPreparedPool.
+object MysqlAcquiring does DbAcquiring {
+    has origin is MysqlDatabase;
+
+    // Connects to origin.
+    MysqlAcquiring(origin is MysqlDatabase) {
+        self.origin = origin;
+    }
+
+    // A new connection and its capabilities.
+    async acquisition() is DbAcquisition {
+        let connection = await origin.connection();
+        DbAcquisition(connection: connection, preparation: connection, transactions: connection);
+    }
+}
+
+// A pool health check: COM_PING through a cheap statement.
+object MysqlHealth does DbChecking {
+    // The check.
+    MysqlHealth() {}
+
+    // Whether origin still answers.
+    async healthy(origin is DbConnection) is bool {
+        try {
+            await origin.execution("DO 1");
+            true;
+        }
+        catch failure is DbFailure {
+            false;
+        }
+    }
+}
+
+// What a statement did, as MySQL reports it.
+object MysqlOutcome {
+    has affected, inserted, warnings is int;
+
+    // The numbers as reported; inserted is -1 when there is no insert id.
+    MysqlOutcome(affected is int, inserted is int, warnings is int) {
+        self.affected = affected;
+        self.inserted = inserted;
+        self.warnings = warnings;
+    }
+
+    // Rows affected (changed rows for UPDATE, as MySQL counts them).
+    affected() is int {
+        affected;
+    }
+
+    // The AUTO_INCREMENT id the statement generated, or none.
+    inserted_id() is Maybe<int> {
+        if inserted < 0 {
+            Maybe.none;
+        }
+        else {
+            Maybe.some(inserted);
+        }
+    }
+
+    // Warnings the statement raised.
+    warnings() is int {
+        warnings;
+    }
+
+    // The portable form.
+    execution() is Execution {
+        Execution(affected);
+    }
+}
+
+// An open MySQL connection. One operation runs at a time; while a row reader
+// is open the connection is busy (DbBusy) until the reader is closed or read
+// to the end.
+object MysqlConnection does DbConnection, DbExecuting, DbPreparing, DbPreparedOpening, Closing {
+    has session is wire.Session;
+    has batch is int;
+    has gone is Atomic<bool>;
+
+    // Adopts a native session; use MysqlDatabase.connection().
+    MysqlConnection(session is wire.Session, batch is int) {
+        self.session = session;
+        self.batch = batch;
+        gone = Atomic(false);
+    }
+
+    destroy {
+        if gone.compare_and_replace(false, true) {
+            wire.close(session);
+            wire.release_session(session);
+        }
+    }
+
+    // Runs a statement that returns no rows.
+    async execution(statement is Statement) is Execution {
+        (await self.outcome(statement)).execution();
+    }
+
+    // Runs a statement and reports affected rows, the insert id and warnings.
+    async outcome(statement is Statement) is MysqlOutcome {
+        let values = MysqlValues(statement.values());
+        let work = MysqlWork(wire.run(
+            session,
+            statement.text(),
+            values.kinds(),
+            values.integers(),
+            values.floats(),
+            values.texts(),
+            values.blobs()
+        ));
+        await work.done();
+        let numbers = wire.take_execution(work.state());
+        MysqlOutcome(affected: numbers[0], inserted: numbers[1], warnings: numbers[2]);
+    }
+
+    // The same with sql and values.
+    async outcome(sql is string, values is ...DbValue) is MysqlOutcome {
+        let listed is @DbValue = values...;
+        await self.outcome(Statement(sql, listed));
+    }
+
+    // Runs a statement and reads its rows one at a time.
+    async rows(statement is Statement) is RowReading {
+        await self.reader(statement);
+    }
+
+    // The same, as MysqlRows with MySQL column details.
+    async reader(statement is Statement) is MysqlRows {
+        let values = MysqlValues(statement.values());
+        let work = MysqlWork(wire.query(
+            session,
+            statement.text(),
+            values.kinds(),
+            values.integers(),
+            values.floats(),
+            values.texts(),
+            values.blobs(),
+            batch
+        ));
+        await work.done();
+        MysqlRows(wire.take_cursor(work.state()));
+    }
+
+    // Runs sql with values bound to its placeholders.
+    async execution(sql is string, values is Sequencing<DbValue>) is Execution {
+        await self.execution(Statement(sql, values));
+    }
+
+    // The values one by one: db.execution("… = ?", DbInteger(7)).
+    async execution(sql is string, values is ...DbValue) is Execution {
+        let listed is @DbValue = values...;
+        await self.execution(Statement(sql, listed));
+    }
+
+    // A query of sql with values bound; one(), maybe() or all(limit) runs it.
+    query(sql is string, values is Sequencing<DbValue>) is DbQuery {
+        Query(origin: self, statement: Statement(sql, values));
+    }
+
+    // The values one by one.
+    query(sql is string, values is ...DbValue) is DbQuery {
+        let listed is @DbValue = values...;
+        Query(origin: self, statement: Statement(sql, listed));
+    }
+
+    // Begins a transaction. MySQL has no deferrable transactions: a
+    // deferrable option is DbFailure (unsupported).
+    async transaction(options is TransactionOptions) is Transaction {
+        await self.begun(options);
+    }
+
+    // The same, as MysqlTransaction.
+    async begun(options is TransactionOptions) is MysqlTransaction {
+        confirm !options::Mode::deferrable
+            else throw DbFailure.detailed(
+                DbFailureKind.unsupported,
+                DbOperation.executing,
+                "MYSQL_DEFERRABLE",
+                "MySQL has no deferrable transactions"
+            );
+        let level = match options::Mode::isolation {
+            case Isolation.default_level: 0;
+            case Isolation.read_uncommitted: 1;
+            case Isolation.read_committed: 2;
+            case Isolation.repeatable_read: 3;
+            case Isolation.serializable: 4;
+        };
+        let work = MysqlWork(wire.begin(session, level, options::Mode::read_only));
+        await work.done();
+        MysqlTransaction(owner: self, session: session);
+    }
+
+    // Prepares text; its values are bound on each run.
+    async prepared(text is string) is PreparedStatement {
+        await self.statement(text);
+    }
+
+    // The same, as MysqlPrepared.
+    async statement(text is string) is MysqlPrepared {
+        let work = MysqlWork(wire.prepare(session, Statement(text).text()));
+        await work.done();
+        MysqlPrepared(state: wire.take_statement(work.state()), batch: batch);
+    }
+
+    // Opens a transaction that can prepare statements.
+    async prepared_transaction(options is TransactionOptions) is DbPreparedTransaction {
+        DbPreparedTransaction(origin: await self.transaction(options), preparation: self);
+    }
+
+    // Whether the server answers (COM_PING).
+    async alive() is bool {
+        try {
+            let work = MysqlWork(wire.ping(session));
+            await work.done();
+            true;
+        }
+        catch failure is DbFailure {
+            false;
+        }
+    }
+
+    // The server version from the handshake, "8.4.3".
+    server_version() is string {
+        wire.session_version(session);
+    }
+
+    // The server's id for this connection (CONNECTION_ID()).
+    thread_id() is int {
+        wire.session_thread(session);
+    }
+
+    // How many statements were interrupted with KILL QUERY.
+    interrupts() is int {
+        wire.session_interrupts(session);
+    }
+
+    // Whether it was closed.
+    closed() is bool {
+        gone.value() || wire.session_closed(session);
+    }
+
+    // Closes it: running work is interrupted, then QUIT; settled() waits.
+    close() is void {
+        if !gone.value() {
+            wire.close(session);
+        }
+    }
+
+    // Waits until close() has finished; false when it was not closed.
+    async settled() is bool {
+        if gone.value() {
+            return true;
+        }
+        let work = MysqlWork(wire.settle(session));
+        await work.done();
+        wire.take_flag(work.state());
+    }
+
+    // Whether a transaction is open on it.
+    in_transaction() is bool {
+        wire.session_in_transaction(session);
+    }
+}
+
+// An open transaction. Statements run on its connection; after commit or
+// rollback it is TransactionEnded. One left open is rolled back before the
+// connection's next operation.
+object MysqlTransaction does Transaction, DbExecuting, DbPreparing {
+    has owner is MysqlConnection;
+    has session is wire.Session;
+    has open is Atomic<bool>;
+
+    // A transaction just begun on owner; use MysqlConnection.begun().
+    MysqlTransaction(owner is MysqlConnection, session is wire.Session) {
+        self.owner = owner;
+        self.session = session;
+        open = Atomic(true);
+    }
+
+    destroy {
+        if open.compare_and_replace(true, false) {
+            wire.abandon(session);
+        }
+    }
+
+    // Whether it is still open.
+    active() is bool {
+        open.value() && !owner.closed();
+    }
+
+    // Runs a statement that returns no rows.
+    async execution(statement is Statement) is Execution {
+        confirm self.active() else throw TransactionEnded.ended;
+        await owner.execution(statement);
+    }
+
+    // Runs a statement and reports affected rows, the insert id and warnings.
+    async outcome(statement is Statement) is MysqlOutcome {
+        confirm self.active() else throw TransactionEnded.ended;
+        await owner.outcome(statement);
+    }
+
+    // Runs a statement and reads its rows.
+    async rows(statement is Statement) is RowReading {
+        confirm self.active() else throw TransactionEnded.ended;
+        await owner.rows(statement);
+    }
+
+    // Prepares text on the transaction's connection.
+    async prepared(text is string) is PreparedStatement {
+        confirm self.active() else throw TransactionEnded.ended;
+        await owner.prepared(text);
+    }
+
+    // Commits. A COMMIT the server completed succeeds, even after a timeout or
+    // cancellation reached it. IndeterminateCommit when its outcome is not
+    // known: the connection broke, or COMMIT was interrupted without an answer
+    // (the connection is then dropped).
+    async commit() is Transaction {
+        confirm open.compare_and_replace(true, false) else throw TransactionEnded.ended;
+        try {
+            let work = MysqlWork(wire.finish(session, true));
+            await work.done();
+        }
+        catch DbFailure.detailed(kind, _, _, _) {
+            if kind == DbFailureKind.connection
+                || kind == DbFailureKind.cancelled
+                || kind == DbFailureKind.timeout {
+                throw IndeterminateCommit.indeterminate;
+            }
+            throw;
+        }
+        self;
+    }
+
+    // Rolls back.
+    async rollback() is Transaction {
+        confirm open.compare_and_replace(true, false) else throw TransactionEnded.ended;
+        let work = MysqlWork(wire.finish(session, false));
+        await work.done();
+        self;
+    }
+
+    // Runs sql with values.
+    async execution(sql is string, values is Sequencing<DbValue>) is Execution {
+        await self.execution(Statement(sql, values));
+    }
+
+    // The values one by one.
+    async execution(sql is string, values is ...DbValue) is Execution {
+        let listed is @DbValue = values...;
+        await self.execution(Statement(sql, listed));
+    }
+
+    // A query of sql with values.
+    query(sql is string, values is Sequencing<DbValue>) is DbQuery {
+        Query(origin: self, statement: Statement(sql, values));
+    }
+
+    // The values one by one.
+    query(sql is string, values is ...DbValue) is DbQuery {
+        let listed is @DbValue = values...;
+        Query(origin: self, statement: Statement(sql, listed));
+    }
+}
+
+// A server-side prepared statement (COM_STMT_PREPARE); close() releases it.
+object MysqlPrepared does PreparedStatement {
+    has state is wire.Statement;
+    has batch is int;
+    has gone is Atomic<bool>;
+
+    // Adopts a native statement; use MysqlConnection.statement().
+    MysqlPrepared(state is wire.Statement, batch is int) {
+        self.state = state;
+        self.batch = batch;
+        gone = Atomic(false);
+    }
+
+    destroy {
+        if gone.compare_and_replace(false, true) {
+            wire.statement_close(state);
+            wire.release_statement(state);
+        }
+    }
+
+    // How many placeholders it has.
+    parameters() is int {
+        wire.statement_parameters(state);
+    }
+
+    // Runs it with values; for statements without rows.
+    async execution(values is Sequencing<DbValue>) is Execution {
+        (await self.outcome(values)).execution();
+    }
+
+    // The same, the values one by one.
+    async execution(values is ...DbValue) is Execution {
+        let listed is @DbValue = values...;
+        await self.execution(listed);
+    }
+
+    // Runs it and reports affected rows, the insert id and warnings.
+    async outcome(values is Sequencing<DbValue>) is MysqlOutcome {
+        let bound = MysqlValues(Statement("DO 0", values).values());
+        let work = MysqlWork(wire.statement_execute(
+            state,
+            bound.kinds(),
+            bound.integers(),
+            bound.floats(),
+            bound.texts(),
+            bound.blobs()
+        ));
+        await work.done();
+        let numbers = wire.take_execution(work.state());
+        MysqlOutcome(affected: numbers[0], inserted: numbers[1], warnings: numbers[2]);
+    }
+
+    // Runs it with values and reads its rows.
+    async rows(values is Sequencing<DbValue>) is RowReading {
+        let bound = MysqlValues(Statement("DO 0", values).values());
+        let work = MysqlWork(wire.statement_query(
+            state,
+            bound.kinds(),
+            bound.integers(),
+            bound.floats(),
+            bound.texts(),
+            bound.blobs(),
+            batch
+        ));
+        await work.done();
+        MysqlRows(wire.take_cursor(work.state()));
+    }
+
+    // The same, the values one by one.
+    async rows(values is ...DbValue) is RowReading {
+        let listed is @DbValue = values...;
+        await self.rows(listed);
+    }
+
+    // Whether it was closed (or its connection was).
+    closed() is bool {
+        gone.value() || wire.statement_closed(state);
+    }
+
+    // Releases it on the server.
+    close() is void {
+        if !gone.value() {
+            wire.statement_close(state);
+        }
+    }
+}
+
+// What the server says about a result column.
+object MysqlColumn {
+    has texts is @string;
+    has numbers is @int;
+
+    // The six texts and five numbers of one column.
+    MysqlColumn(texts is @string, numbers is @int) {
+        confirm texts.size() == 6 && numbers.size() == 5
+            else throw InvalidMysqlOptions.because("column details");
+        self.texts = texts;
+        self.numbers = numbers;
+    }
+
+    // The column's label in the result.
+    name() is string {
+        texts[0];
+    }
+
+    // The SQL type: "bigint unsigned", "decimal(20,4)", "varchar"...
+    declaration() is string {
+        texts[1];
+    }
+
+    // The column's name in its table ("" for an expression).
+    original_name() is string {
+        texts[2];
+    }
+
+    // The table's label in the query.
+    table() is string {
+        texts[3];
+    }
+
+    // The table's own name.
+    original_table() is string {
+        texts[4];
+    }
+
+    // The schema (database) of the table.
+    schema() is string {
+        texts[5];
+    }
+
+    // The protocol type code (MYSQL_TYPE_*).
+    type_code() is int {
+        numbers[0];
+    }
+
+    // The column flags (NOT_NULL 1, PRI_KEY 2, UNIQUE 4, UNSIGNED 32, BINARY 128, AUTO_INCREMENT 512...).
+    flags() is int {
+        numbers[1];
+    }
+
+    // The collation id (63 is binary).
+    collation() is int {
+        numbers[2];
+    }
+
+    // Digits after the point.
+    decimals() is int {
+        numbers[3];
+    }
+
+    // The display length.
+    length() is int {
+        numbers[4];
+    }
+
+    // Whether it may hold NULL.
+    nullable() is bool {
+        numbers[1] % 2 == 0;
+    }
+}
+
+// The rows of one result, fetched batch by batch.
+object MysqlRows does RowReading, Closing {
+    has cursor is wire.Cursor;
+    has described is @Column;
+    has buffered is Atomic<@Row>;
+    has next_row is Atomic<int>;
+    has busy, gone is Atomic<bool>;
+
+    // Adopts a native cursor; use MysqlConnection.reader().
+    MysqlRows(cursor is wire.Cursor) {
+        self.cursor = cursor;
+        let texts = wire.cursor_texts(cursor);
+        let count = int(texts.size() / 6);
+        let columns is @Column = (0..count).map() -> index {
+            Column(index: index, name: texts[index * 6], declaration: texts[index * 6 + 1]);
+        };
+        described = columns;
+        let empty is @Row = [];
+        buffered = Atomic(empty);
+        next_row = Atomic(0);
+        busy = Atomic(false);
+        gone = Atomic(false);
+    }
+
+    destroy {
+        if gone.compare_and_replace(false, true) {
+            wire.cursor_close(cursor);
+            wire.release_cursor(cursor);
+        }
+    }
+
+    // The columns.
+    columns() is Sequencing<Column> {
+        described;
+    }
+
+    // Everything the server described about the columns.
+    details() is @MysqlColumn {
+        let texts = wire.cursor_texts(cursor);
+        let numbers = wire.cursor_numbers(cursor);
+        (0..described.size()).map() -> index {
+            MysqlColumn(
+                texts: texts.slice(index * 6, index * 6 + 6),
+                numbers: numbers.slice(index * 5, index * 5 + 5)
+            );
+        };
+    }
+
+    // Whether it was closed.
+    closed() is bool {
+        gone.value() || wire.cursor_closed(cursor);
+    }
+
+    // Stops reading; the rest of the answer is dropped in the background.
+    close() is void {
+        if !gone.value() {
+            wire.cursor_close(cursor);
+        }
+    }
+
+    // The next row; RowsEnded at the end. A row() cancelled while it fetches
+    // closes the reader, because a batch the fetch already took would be lost
+    // with it: the next row() throws DbClosed instead of skipping rows.
+    async row() is Row {
+        confirm !self.closed() else throw DbClosed.closed;
+        confirm busy.compare_and_replace(false, true) else throw DbBusy.busy;
+        defer busy.replace(false);
+        if next_row.value() >= buffered.value().size() {
+            confirm !wire.cursor_ended(cursor) else throw RowsEnded.ended;
+            confirm !self.closed() else throw DbClosed.closed;
+            let work = MysqlWork(wire.fetch(cursor));
+            try {
+                await work.done();
+            }
+            catch failure is Cancelled {
+                wire.cursor_close(cursor);
+                throw;
+            }
+            let batch = MysqlBatch(state: wire.take_batch(work.state()));
+            buffered.replace(batch.rows(described));
+            next_row.replace(0);
+            confirm buffered.value().size() > 0 else throw RowsEnded.ended;
+        }
+        let index = next_row.value();
+        next_row.replace(index + 1);
+        buffered.value()[index];
+    }
+}
+
+// One fetched batch, turned into rows.
+hidden object MysqlBatch {
+    has state is wire.Batch;
+
+    MysqlBatch(state is wire.Batch) {
+        self.state = state;
+    }
+
+    destroy {
+        wire.release_batch(state);
+    }
+
+    rows(columns is @Column) is @Row {
+        let width = columns.size();
+        let count = wire.batch_rows(state);
+        let kinds = wire.batch_kinds(state);
+        let slots = wire.batch_slots(state);
+        let integers = wire.batch_integers(state);
+        let floats = wire.batch_floats(state);
+        let texts = wire.batch_texts(state);
+        let blobs = wire.batch_blobs(state);
+        (0..count).map() -> row {
+            let values is @DbValue = (0..width).map() -> column {
+                let cell = row * width + column;
+                let slot = slots[cell];
+                let kind = kinds[cell];
+                let value is DbValue = if kind == 1 {
+                    DbInteger(integers[slot]);
+                }
+                else if kind == 2 {
+                    DbFloating(floats[slot]);
+                }
+                else if kind == 3 {
+                    DbDecimal(Decimal(texts[slot]));
+                }
+                else if kind == 4 || kind == 6 {
+                    DbText(texts[slot]);
+                }
+                else if kind == 5 {
+                    DbBytes(blobs[slot]);
+                }
+                else {
+                    DbNull();
+                };
+                value;
+            };
+            Row(columns: columns, values: values);
+        };
+    }
+}
+
+// Values as the native side takes them: parallel arrays, one entry per value.
+hidden object MysqlValues {
+    has captured is @MysqlValue;
+
+    MysqlValues(values is Sequencing<DbValue>) {
+        let listed is @MysqlValue = (0..values.size()).map() -> index {
+            let value = MysqlValue();
+            values.item(index).print(value);
+            value;
+        };
+        captured = listed;
+    }
+
+    kinds() is @int {
+        captured.map() -> value {
+            value.kind();
+        };
+    }
+
+    integers() is @int {
+        captured.map() -> value {
+            value.integer_value();
+        };
+    }
+
+    floats() is @float {
+        captured.map() -> value {
+            value.float_value();
+        };
+    }
+
+    texts() is @string {
+        captured.map() -> value {
+            value.text_value();
+        };
+    }
+
+    blobs() is @@byte {
+        captured.map() -> value {
+            value.bytes_value();
+        };
+    }
+}
+
+// One value, captured through the DbValueWriting protocol: kinds 0 NULL,
+// 1 integer (booleans as 0 and 1), 2 float, 3 text (decimals in plain
+// notation), 4 bytes.
+hidden object MysqlValue does DbValueWriting {
+    has code is Atomic<int>;
+    has whole is Atomic<int>;
+    has real is Atomic<float>;
+    has words is Atomic<string>;
+    has octets is Atomic<@byte>;
+
+    MysqlValue() {
+        code = Atomic(0);
+        whole = Atomic(0);
+        real = Atomic(0.0);
+        words = Atomic("");
+        let empty is @byte = [];
+        octets = Atomic(empty);
+    }
+
+    kind() is int {
+        code.value();
+    }
+
+    integer_value() is int {
+        whole.value();
+    }
+
+    float_value() is float {
+        real.value();
+    }
+
+    text_value() is string {
+        words.value();
+    }
+
+    bytes_value() is @byte {
+        octets.value();
+    }
+
+    null_value() is void {
+        code.replace(0);
+    }
+
+    boolean(value is bool) is void {
+        code.replace(1);
+        whole.replace(if value {
+            1;
+        }
+        else {
+            0;
+        });
+    }
+
+    integer(value is int) is void {
+        code.replace(1);
+        whole.replace(value);
+    }
+
+    floating(value is float) is void {
+        code.replace(2);
+        real.replace(value);
+    }
+
+    decimal(value is Decimal) is void {
+        code.replace(3);
+        words.replace(MysqlDecimalText(value).string());
+    }
+
+    text(value is string) is void {
+        code.replace(3);
+        words.replace(value);
+    }
+
+    bytes(value is @byte) is void {
+        code.replace(4);
+        octets.replace(value);
+    }
+}
+
+// A decimal in MySQL's plain notation ("1000", "-0.05", "350.5001"), the
+// form values are bound in; Decimal.string() may use an exponent ("1e3").
+object MysqlDecimalText {
+    has origin is Decimal;
+
+    // The text of origin.
+    MysqlDecimalText(origin is Decimal) {
+        self.origin = origin;
+    }
+
+    // The digits, without an exponent.
+    string() is string {
+        let coefficient = origin.coefficient();
+        let exponent = origin.exponent();
+        let negative = coefficient < 0;
+        let digits = if negative {
+            (0 - coefficient).string();
+        }
+        else {
+            coefficient.string();
+        };
+        let sign = if negative {
+            "-";
+        }
+        else {
+            "";
+        };
+        if exponent >= 0 {
+            sign + digits + MysqlZeros(exponent).string();
+        }
+        else {
+            let scale = 0 - exponent;
+            let padded = MysqlZeros(scale + 1 - digits.length()).string() + digits;
+            let point = padded.length() - scale;
+            sign + padded.slice(0, point) + "." + padded.slice(point, padded.length());
+        }
+    }
+}
+
+hidden object MysqlZeros {
+    has count is int;
+
+    MysqlZeros(count is int) {
+        self.count = count;
+    }
+
+    string() is string {
+        if count <= 0 {
+            "";
+        }
+        else {
+            (0..count).map() -> index {
+                "0";
+            }.join("");
+        }
+    }
+}
+
+// One native operation: waited for in 50 ms slices, cancelled on the server
+// when the waiting task is cancelled, released on scope exit.
+hidden object MysqlWork {
+    has state is wire.Pending;
+
+    MysqlWork(state is wire.Pending) {
+        self.state = state;
+    }
+
+    destroy {
+        wire.release_pending(state);
+    }
+
+    state() is wire.Pending {
+        state;
+    }
+
+    async done() is void {
+        try {
+            loop {
+                last if await wire.wait(state, 50);
+            }
+        }
+        catch failure is Cancelled {
+            wire.cancel(state);
+            throw;
+        }
+        let failed = wire.failure(state);
+        if failed.size() > 0 {
+            MysqlFailure(failed).raise();
+        }
+    }
+}
+
+// A native failure in the shape of db/error.
+hidden object MysqlFailure {
+    has parts is @string;
+
+    MysqlFailure(parts is @string) {
+        self.parts = parts;
+    }
+
+    raise() is void {
+        let code = parts[2];
+        if code == "closed" {
+            throw DbClosed.closed;
+        }
+        if code == "busy" {
+            throw DbBusy.busy;
+        }
+        throw DbFailure.detailed(self.kind(), self.operation(), code, parts[4]);
+    }
+
+    kind() is DbFailureKind {
+        match parts[0] {
+            case "connection": DbFailureKind.connection;
+            case "constraint": DbFailureKind.constraint;
+            case "syntax": DbFailureKind.syntax;
+            case "data": DbFailureKind.data;
+            case "permission": DbFailureKind.permission;
+            case "busy": DbFailureKind.busy;
+            case "deadlock": DbFailureKind.deadlock;
+            case "serialization": DbFailureKind.serialization;
+            case "timeout": DbFailureKind.timeout;
+            case "cancelled": DbFailureKind.cancelled;
+            case "resource": DbFailureKind.resource;
+            case "unsupported": DbFailureKind.unsupported;
+            else {
+                DbFailureKind.unexpected;
+            }
+        };
+    }
+
+    operation() is DbOperation {
+        match parts[1] {
+            case "connecting": DbOperation.connecting;
+            case "preparing": DbOperation.preparing;
+            case "fetching": DbOperation.fetching;
+            case "committing": DbOperation.committing;
+            case "rolling_back": DbOperation.rolling_back;
+            case "closing": DbOperation.closing;
+            else {
+                DbOperation.executing;
+            }
+        };
+    }
+}
+
+// Options that cannot be used; reason says which.
+enum InvalidMysqlOptions is Error = (
+    // Why.
+    because(reason is string)
+);
+
+test "decimals bind in plain notation" {
+    test.is(MysqlDecimalText(Decimal("1e3")).string(), "1000");
+    test.is(MysqlDecimalText(Decimal("-0.05")).string(), "-0.05");
+    test.is(MysqlDecimalText(Decimal("12.50")).string(), "12.5");
+    test.is(MysqlDecimalText(Decimal("0")).string(), "0");
+    test.is(
+        MysqlDecimalText(Decimal("123456789012345678901234567890.000000001")).string(),
+        "123456789012345678901234567890.000000001"
+    );
+}
+
+test "values are captured kind by kind" {
+    let values = MysqlValues([
+        DbNull(),
+        DbBoolean(true),
+        DbInteger(-7),
+        DbFloating(1.5),
+        DbDecimal(Decimal("9.50")),
+        DbText("Ada"),
+        DbBytes([1.byte()]),
+        DbText(Maybe<string>.none)
+    ]);
+    test.is(values.kinds(), [0, 1, 1, 2, 3, 3, 4, 0]);
+    test.is(values.integers()[1], 1);
+    test.is(values.integers()[2], -7);
+    test.is(values.texts()[4], "9.5");
+    test.is(values.texts()[5], "Ada");
+    test.is(values.blobs()[6], [1.byte()]);
+}
+
+test "options validate their ranges" {
+    let refused = try {
+        MysqlOptions(
+            database: "shop",
+            connect_timeout: Duration(seconds: 1.rat()),
+            statement_timeout: Duration(seconds: 0.rat()),
+            interrupt_grace: Duration(seconds: 1.rat()),
+            close_timeout: Duration(seconds: 1.rat()),
+            batch: 0,
+            statement_cache: 8
+        );
+        "";
+    }
+    catch InvalidMysqlOptions.because(reason) {
+        reason;
+    };
+    test.is(refused, "batch must be 1..65536 rows");
+    test.is(MysqlOptions("shop").settings()["statement_timeout_ms"], "0");
+    test.is(MysqlOptions("shop").settings()["connect_timeout_ms"], "10000");
+}

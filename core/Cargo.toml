@@ -1,0 +1,21 @@
+[package]
+name = "okkama-mysql-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+description = "MySQL adapter of okkama-mysql over mysql_async: sessions, operations, values, failures; no Okkama SDK dependency"
+
+[lib]
+name = "mysql_core"
+
+[dependencies]
+mysql_async = { version = "=0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "time", "sync", "macros"] }
+# Only to recognise certificate failures inside mysql_async I/O errors; the same version mysql_async uses.
+rustls = { version = "0.23.47", default-features = false }
+
+[dev-dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
