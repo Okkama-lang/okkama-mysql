@@ -69,6 +69,41 @@ v0.7.3). The runner is x86_64 (`uname -m` checked by the job), no emulation and 
 
 Pushes without a candidate still fail the native job with `BLOCKED`, as designed.
 
+### Host 0.7.4 candidate 54f9821b4, Packages 47511766886, macOS arm64 (2026-12-05)
+
+A local repeat of the host-dependent checks on the 0.7.4 candidate host. Linux x86_64 on that host
+follows once the tagged Packages build is published; this run is macOS arm64 only.
+
+| | |
+|---|---|
+| Host | Okkama `release/074` 54f9821b4fe67c15a02775acc302229247e8301a, artifacts of [Packages 47511766886](https://github.com/Okkama-lang/okkama/actions/runs/47511766886) (no release): `okkama-0.7.4-nightly.20261205.54f9821-macos-aarch64.tar.gz`, sha256 `c6bab5edc851b2859235b7d002e90646a72e4ada61544f7b63e15cc06ea0621e` (checked against its `.sha256`), installed with `install.sh --prefix` into a private prefix; `okkama --version` prints `okkama 0.7.4`, `blade --version` `0.7.4` |
+| SDK | not repacked: the directory source of the CANDIDATE run below (commit 183536218c49), sha256 checked again: abi `514da5d2…3554`, macros `50951a79…4699`, ext `be7ae499…9211` |
+| Rust | 1.97.1 (8bab26f4f 2026-07-14), aarch64-apple-darwin |
+| MySQL | `mysql:8.4.13@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5` (arm64), server 8.4.13, TLS |
+
+| Check | Normal | `OKKAMA_EXT_CHECK=1` |
+|---|---|---|
+| `okkama fmt --check`, `okkama lint` (6 accessor notes, as with 0.7.3; no warnings), `okkama check` of the modules and tests | pass | |
+| Module tests (`okkama run -t src/mysql.ok`) | pass | pass |
+| Independent Blade project of both README examples under `env -i` with empty HOME and CARGO_HOME: `blade sync`, `blade build` (`cargo build --release --locked`), `blade run`, output compared (the pool example's `Within` prints `timed out`), `blade run --no-native` refuses | pass (nothing downloaded) | pass |
+| `okkama ext declare` of the library Blade built | matches `src/native.ok` | |
+| `tests/live.ok` against MySQL 8.4, three runs each | 15/15, 15/15, 15/15 | 15/15, 15/15, 15/15 |
+
+The checks #1335 (`Within`/`Before`) touches, from those runs:
+
+| Check in `tests/live.ok` | Normal (3 runs) | `OKKAMA_EXT_CHECK=1` (3 runs) |
+|---|---|---|
+| `Within` 300 ms over `SELECT SLEEP(20)`: `TimedOut`, caller released; `KILL QUERY` stops the statement; connection reusable, one interrupt | released in 342 / 328 / 337 ms, server stopped within 60 / 59 / 57 ms | 338 / 335 / 326 ms, 58 / 58 / 58 ms |
+| `Within` 300 ms over a slow `row()`: `TimedOut`, reader closed, next `row()` is `DbClosed`, connection reusable | pass | pass |
+| `statement_timeout` 300 ms: `MYSQL_TIMEOUT`, connection reusable | pass | pass |
+| Close during a running statement: interrupted, `settled()` | settled in 206 / 206 / 209 ms, `DbClosed` after | 205 / 208 / 205 ms |
+| Pool overload, killed connection replaced; four concurrent `SLEEP(0.5)` | pass, 510–513 ms | pass, 509–526 ms |
+
+"Server stopped within" counts from the caller's release to the first process-list query that no
+longer shows the statement, polled every 50 ms. On this host it is one poll (about 58 ms); host
+0.7.3 with the same library on the same machine gave 61 / 2 / 56 ms, so this is the local Docker
+timing and not a change of 0.7.4 (on the x86_64 runner it was 1–2 ms).
+
 ### CANDIDATE run: SDK archives with LICENSE (2026-12-05)
 
 A candidate run: it does not change acceptance, and the final SDK is checked again before the
