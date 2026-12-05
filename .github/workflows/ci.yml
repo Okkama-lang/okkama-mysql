@@ -180,6 +180,15 @@ jobs:
           test "$(git -C .sdk-candidate-source rev-parse HEAD)" = "$SDK_CANDIDATE"
           # With sdk_crate_sha256 set, a packed crate with another sha256 fails the job.
           scripts/sdk-candidate.sh .sdk-candidate-source "$RUNNER_TEMP/sdk" $SDK_CRATE_SHA256
+          # The unpacked SDK crates the consumer's Cargo reads carry the
+          # repository's LICENSE at that commit, byte for byte.
+          git -C .sdk-candidate-source show HEAD:LICENSE > "$RUNNER_TEMP/okkama-LICENSE"
+          sha256sum "$RUNNER_TEMP/okkama-LICENSE"
+          for crate in okkama-ext-abi okkama-ext-macros okkama-ext; do
+            cmp "$RUNNER_TEMP/okkama-LICENSE" "$RUNNER_TEMP/sdk/crates/$crate-0.1.0/LICENSE"
+            grep -q '"LICENSE":' "$RUNNER_TEMP/sdk/crates/$crate-0.1.0/.cargo-checksum.json"
+            echo "$crate-0.1.0: LICENSE present in the unpacked crate, equal to the repository's"
+          done
           rm -rf .sdk-candidate-source
           echo "OKKAMA_SDK_CANDIDATE=$RUNNER_TEMP/sdk" >> "$GITHUB_ENV"
       - name: Start MySQL 8.4 with TLS and test data (pinned image)
@@ -187,16 +196,22 @@ jobs:
           scripts/mysql-up.sh
           docker image inspect --format '{{.Id}} {{.Architecture}}' "$MYSQL_IMAGE"
           docker exec okkama-mysql-test mysql -uroot -proot-test-only -N -e "SELECT VERSION()" 2>/dev/null
-      - name: README examples through blade sync/build/run in an independent project
-        env:
-          MYSQL_PORT: "33061"
-          MYSQL_USER: okkama_tls
-          MYSQL_PASSWORD: okkama-test-only
+      - name: README examples through blade sync/build/run in an independent project (env -i, empty HOME and CARGO_HOME)
         run: |
           scripts/readme-examples.sh
-          export MYSQL_CA="$PWD/.test/certs/ca.pem"
+          # A clean environment: nothing but the released Okkama, the pinned
+          # toolchain's own bin directory (no rustup proxy) and the system tools.
+          toolchain="$(rustc --print sysroot)/bin"
           for example in quickstart pool; do
-            SMOKE_DIR="$RUNNER_TEMP/smoke-$example" scripts/consumer-smoke.sh ".test/readme/$example.ok" "tests/readme/$example.out"
+            home="$RUNNER_TEMP/home-$example"
+            mkdir -p "$home/cargo"
+            env -i HOME="$home" CARGO_HOME="$home/cargo" \
+              PATH="$RUNNER_TEMP/okkama/bin:$toolchain:/usr/bin:/bin" \
+              OKKAMA_SDK_CANDIDATE="${OKKAMA_SDK_CANDIDATE:-}" OKKAMA_SDK_PUBLISHED="$OKKAMA_SDK_PUBLISHED" \
+              MYSQL_PORT=33061 MYSQL_USER=okkama_tls MYSQL_PASSWORD=okkama-test-only \
+              MYSQL_CA="$PWD/.test/certs/ca.pem" SMOKE_DIR="$RUNNER_TEMP/smoke-$example" \
+              scripts/consumer-smoke.sh ".test/readme/$example.ok" "tests/readme/$example.out"
+            echo "CARGO_HOME after the build: $(find "$home/cargo" -mindepth 1 | wc -l) entries"
           done
       - name: The library Blade built
         run: |
@@ -208,6 +223,10 @@ jobs:
           strip() { grep -v -E '^[[:space:]]*(//|$)' "$1"; }
           diff -u <(strip src/native.ok) <(strip "$RUNNER_TEMP/declared-fmt.ok")
       - name: Okkama end-to-end tests through the native library
+        run: okkama run --ext "$RUNNER_TEMP/smoke-quickstart/app/target/native/mysql/extension.so" tests/live.ok
+      - name: The same end-to-end tests with the host's extension checks (OKKAMA_EXT_CHECK=1)
+        env:
+          OKKAMA_EXT_CHECK: "1"
         run: okkama run --ext "$RUNNER_TEMP/smoke-quickstart/app/target/native/mysql/extension.so" tests/live.ok
       - name: Server log on failure
         if: failure()
