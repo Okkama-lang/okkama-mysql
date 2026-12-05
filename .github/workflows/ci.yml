@@ -9,13 +9,15 @@ on:
       sdk_candidate:
         description: >-
           Okkama-lang/okkama commit (full SHA) whose SDK crates are packed on the runner
-          into a local Cargo source; empty = OKKAMA_SDK_COMMIT below
+          into a local Cargo source; give it together with sdk_crate_sha256, or leave both
+          empty for the pin OKKAMA_SDK_COMMIT/OKKAMA_SDK_SHA256 below
         required: false
         default: ""
       sdk_crate_sha256:
         description: >-
-          Optional expected sha256 of the packed crates, e.g. the ones tools/sdk/check.py
-          printed for the same commit: NAME-VERSION.crate=SHA256, comma separated
+          The sha256 of all three packed crates of that commit (what tools/sdk/check.py
+          printed for it): okkama-ext-abi, okkama-ext-macros and okkama-ext, each once, as
+          NAME-VERSION.crate=SHA256, comma separated; required with sdk_candidate
         required: false
         default: ""
 
@@ -34,11 +36,16 @@ env:
   # mysql:8.4.13, multi-arch index digest
   MYSQL_IMAGE: "mysql:8.4.13@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5"
   # The Okkama Rust SDK (okkama-ext 0.1.0, Okkama-lang/okkama#1238) is not on
-  # crates.io. A full SHA here (or the sdk_candidate input) makes the native
-  # job pack that commit's SDK crates with `cargo package` and build against
-  # them through Cargo source replacement. Empty: the job uses crates.io if the
-  # SDK is published there and fails with BLOCKED otherwise.
+  # crates.io. A full SHA here with the sha256 of its three crates (or the
+  # sdk_candidate and sdk_crate_sha256 inputs) makes the native job pack that
+  # commit's SDK crates with Okkama's tools/sdk/check.py packaging, check each
+  # .crate's sha256 and build against them through Cargo source replacement.
+  # The commit and the three sha256 are one pin: they change together, and a
+  # commit without all three (or sha256 without a commit) fails the "Where the
+  # Rust SDK comes from" job. Both empty: the job uses crates.io if the SDK is
+  # published there and fails with BLOCKED otherwise.
   OKKAMA_SDK_COMMIT: ""
+  OKKAMA_SDK_SHA256: ""
   CARGO_TERM_COLOR: never
 
 jobs:
@@ -102,18 +109,48 @@ jobs:
     timeout-minutes: 5
     outputs:
       candidate: ${{ steps.pick.outputs.candidate }}
+      sha256: ${{ steps.pick.outputs.sha256 }}
       published: ${{ steps.pick.outputs.published }}
       label: ${{ steps.pick.outputs.label }}
     steps:
       - id: pick
         env:
           INPUT: ${{ inputs.sdk_candidate }}
+          INPUT_SHA256: ${{ inputs.sdk_crate_sha256 }}
         run: |
-          candidate="${INPUT:-$OKKAMA_SDK_COMMIT}"
+          # The commit and the sha256 of its three crates travel together: from
+          # the inputs (both given) or from the pin (both set). Anything else
+          # would pack a commit with fewer than three crates checked.
+          if [ -n "$INPUT" ] || [ -n "$INPUT_SHA256" ]; then
+            if [ -z "$INPUT" ] || [ -z "$INPUT_SHA256" ]; then
+              echo "::error::sdk_candidate and sdk_crate_sha256 go together: give the commit and the sha256 of its three crates, or neither"
+              exit 1
+            fi
+            candidate="$INPUT"; sha256="$INPUT_SHA256"; origin="inputs sdk_candidate/sdk_crate_sha256"
+          else
+            candidate="$OKKAMA_SDK_COMMIT"; sha256="$OKKAMA_SDK_SHA256"; origin="OKKAMA_SDK_COMMIT/OKKAMA_SDK_SHA256"
+            if [ -z "$candidate" ] && [ -n "$sha256" ]; then
+              echo "::error::OKKAMA_SDK_SHA256 is set without OKKAMA_SDK_COMMIT: the pin is the commit and its sha256 together"
+              exit 1
+            fi
+          fi
           published=0
           if [ -n "$candidate" ]; then
             if ! printf '%s' "$candidate" | grep -Eq '^[0-9a-f]{40}$'; then
               echo "::error::the SDK candidate must be a full 40-character commit SHA, got '$candidate'"
+              exit 1
+            fi
+            # Exactly the three SDK crates, each once, each with a 64-hex sha256.
+            names=""
+            for word in $(printf '%s' "$sha256" | tr ',' ' '); do
+              if ! printf '%s' "$word" | grep -Eq '^okkama-ext(-abi|-macros)?-[0-9]+[.][0-9]+[.][0-9]+[.]crate=[0-9a-f]{64}$'; then
+                echo "::error::$origin: '$word' is not okkama-ext[-abi|-macros]-VERSION.crate=SHA256"
+                exit 1
+              fi
+              names="$names $(printf '%s' "${word%%=*}" | sed -E 's/-[0-9]+[.][0-9]+[.][0-9]+[.]crate$//')"
+            done
+            if [ "$(printf '%s\n' $names | LC_ALL=C sort | tr '\n' ' ')" != "okkama-ext okkama-ext-abi okkama-ext-macros " ]; then
+              echo "::error::$origin: the sha256 must name okkama-ext-abi, okkama-ext-macros and okkama-ext once each, got:$names"
               exit 1
             fi
             label="SDK candidate ${candidate:0:12}, packed locally"
@@ -126,6 +163,7 @@ jobs:
           echo "$label"
           {
             echo "candidate=$candidate"
+            echo "sha256=$sha256"
             echo "published=$published"
             echo "label=$label"
           } >> "$GITHUB_OUTPUT"
@@ -137,7 +175,7 @@ jobs:
     timeout-minutes: 40
     env:
       SDK_CANDIDATE: ${{ needs.sdk.outputs.candidate }}
-      SDK_CRATE_SHA256: ${{ inputs.sdk_crate_sha256 }}
+      SDK_CRATE_SHA256: ${{ needs.sdk.outputs.sha256 }}
       OKKAMA_SDK_PUBLISHED: ${{ needs.sdk.outputs.published }}
     steps:
       - uses: actions/checkout@v4
@@ -178,7 +216,7 @@ jobs:
         if: env.SDK_CANDIDATE != ''
         run: |
           test "$(git -C .sdk-candidate-source rev-parse HEAD)" = "$SDK_CANDIDATE"
-          # With sdk_crate_sha256 set, a packed crate with another sha256 fails the job.
+          # A packed crate with another sha256 than SDK_CRATE_SHA256 says fails the job.
           scripts/sdk-candidate.sh .sdk-candidate-source "$RUNNER_TEMP/sdk" $SDK_CRATE_SHA256
           # The unpacked SDK crates the consumer's Cargo reads carry the
           # repository's LICENSE at that commit, byte for byte.

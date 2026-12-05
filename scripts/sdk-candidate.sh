@@ -21,7 +21,9 @@
 #                    config.toml       the source replacement for .cargo/config.toml
 # EXPECTED_SHA256  optional NAME-VERSION.crate=SHA256 words (or comma separated):
 #                  each packed crate must have that sha256, e.g. the canonical
-#                  values tools/sdk/check.py printed for the same commit.
+#                  values tools/sdk/check.py printed for the same commit. Given
+#                  at all, they must name every packed crate exactly once: a
+#                  partial set fails instead of leaving crates unchecked.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SOURCE="$(cd "$1" && pwd)"
@@ -61,13 +63,25 @@ rm -rf "$OUT/check"
 echo "== sha256 of the packed SDK"
 (cd "$OUT/packages" && if command -v sha256sum >/dev/null; then sha256sum ./*.crate; else shasum -a 256 ./*.crate; fi)
 shift 2
+named=()
 for expected in $(printf '%s ' "$@" | tr ',' ' '); do
+    if [[ ! "$expected" =~ ^[A-Za-z0-9_.-]+\.crate=[0-9a-f]{64}$ ]]; then
+        echo "expected NAME-VERSION.crate=SHA256 (64 hex digits), got '$expected'" >&2
+        exit 1
+    fi
     file="${expected%%=*}"
     want="${expected#*=}"
     if [[ ! -f "$OUT/packages/$file" ]]; then
         echo "expected $file, which was not packed" >&2
         exit 1
     fi
+    for seen in "${named[@]+"${named[@]}"}"; do
+        if [[ "$seen" == "$file" ]]; then
+            echo "$file: sha256 given twice" >&2
+            exit 1
+        fi
+    done
+    named+=("$file")
     got="$(python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$OUT/packages/$file")"
     if [[ "$got" != "$want" ]]; then
         echo "$file: sha256 $got, expected $want" >&2
@@ -75,6 +89,17 @@ for expected in $(printf '%s ' "$@" | tr ',' ' '); do
     fi
     echo "$file: sha256 as expected"
 done
+if [[ ${#named[@]} -gt 0 ]]; then
+    for packed in "$OUT"/packages/*.crate; do
+        file="$(basename "$packed")"
+        found=0
+        for seen in "${named[@]}"; do [[ "$seen" == "$file" ]] && found=1; done
+        if [[ $found == 0 ]]; then
+            echo "$file was packed but no sha256 was given for it: give all of them or none" >&2
+            exit 1
+        fi
+    done
+fi
 
 echo "== directory source"
 python3 -I "$ROOT/scripts/sdk-directory.py" "$ROOT/native/Cargo.lock" "$OUT/packages" "$OUT/crates"

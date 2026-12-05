@@ -397,11 +397,13 @@ The test settings are `MYSQL_TEST_HOST`, `MYSQL_TEST_PORT` (33061), `MYSQL_TEST_
 - **native-and-smoke** (ubuntu-24.04 x86_64, no emulation): builds the native library with
   `blade build` in an independent Blade project made from the README examples, runs them with
   `blade run`, compares the library's exports with `src/native.ok` and runs `tests/live.ok`
-  against MySQL 8.4 with TLS. The SDK comes from a candidate commit of the public Okkama
-  repository, set in `OKKAMA_SDK_COMMIT` in the workflow or in the `sdk_candidate` input of a
-  manual run: the job sparse-checks out that commit and packs the SDK with
-  `scripts/sdk-candidate.sh`, through Okkama's `tools/sdk/check.py` packaging stage. The
-  `sdk_crate_sha256` input makes the job compare the packed crates with expected sha256 values. With no candidate and no SDK on crates.io, the job **fails on
+  against MySQL 8.4 with TLS. The SDK comes from a candidate commit of the Okkama repository,
+  set together with the sha256 of its three crates: `OKKAMA_SDK_COMMIT` and `OKKAMA_SDK_SHA256` in
+  the workflow, or both inputs `sdk_candidate` and `sdk_crate_sha256` of a manual run (a commit
+  without the sha256 of all three crates, or sha256 without a commit, fails). The job
+  sparse-checks out that commit, packs the SDK with `scripts/sdk-candidate.sh` through Okkama's
+  `tools/sdk/check.py` packaging stage and requires each packed crate to have its sha256. With no
+  candidate and no SDK on crates.io, the job **fails on
   purpose with `BLOCKED`**, so the end-to-end tests and the Blade build and run never show as
   green without having run.
 
