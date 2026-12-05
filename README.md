@@ -21,7 +21,7 @@ those jobs fail with `BLOCKED`.
 |---|---|---|
 | Okkama / Blade | 0.7.3 (release archives; 0.7.2 also verified) | Native extensions need ABI 1, which loads on Unix only. macOS arm64 and Linux x86_64 are fully verified; Linux x86_64 natively in CI with a packed SDK candidate (see [docs/verification.md](docs/verification.md)). |
 | Native ABI | 1 (`OKKAMA_EXT_ABI`) | Matched exactly by the host. |
-| Okkama Rust SDK | `okkama-ext` 0.1.0, revisions d208221d1 and candidate 43e69a8955ce (#1238) | **Not published** yet (no crates.io release). Packed locally from an Okkama source tree; see [Installation](#installation). |
+| Okkama Rust SDK | `okkama-ext` 0.1.0, revisions d208221d1, candidate 43e69a8955ce and 183536218 (#1238); CI pins `31325422a` (the SDK under MIT OR Apache-2.0, Okkama PR #1342 into `release/074`) | **Not published** yet (no crates.io release). Packed locally from an Okkama source tree; see [Installation](#installation). |
 | Rust | 1.97 or newer, edition 2024 | Blade runs `cargo build --release --locked`. |
 | MySQL server | 8.4 LTS (tested 8.4.13) | `caching_sha2_password` and `mysql_native_password`. |
 | MariaDB server | 11.4 (tested 11.4.14) | The same test suites pass. |
@@ -397,16 +397,21 @@ The test settings are `MYSQL_TEST_HOST`, `MYSQL_TEST_PORT` (33061), `MYSQL_TEST_
 - **native-and-smoke** (ubuntu-24.04 x86_64, no emulation): builds the native library with
   `blade build` in an independent Blade project made from the README examples, runs them with
   `blade run`, compares the library's exports with `src/native.ok` and runs `tests/live.ok`
-  against MySQL 8.4 with TLS. The SDK comes from a candidate commit of the public Okkama
-  repository, set in `OKKAMA_SDK_COMMIT` in the workflow or in the `sdk_candidate` input of a
-  manual run: the job sparse-checks out that commit and packs the SDK with
-  `scripts/sdk-candidate.sh`, through Okkama's `tools/sdk/check.py` packaging stage. The
-  `sdk_crate_sha256` input makes the job compare the packed crates with expected sha256 values. With no candidate and no SDK on crates.io, the job **fails on
+  against MySQL 8.4 with TLS. The SDK comes from a candidate commit of the Okkama repository,
+  set together with the sha256 of its three crates: `OKKAMA_SDK_COMMIT` and `OKKAMA_SDK_SHA256` in
+  the workflow, or both inputs `sdk_candidate` and `sdk_crate_sha256` of a manual run (a commit
+  without the sha256 of all three crates, or sha256 without a commit, fails). The job
+  sparse-checks out that commit, packs the SDK with `scripts/sdk-candidate.sh` through Okkama's
+  `tools/sdk/check.py` packaging stage and requires each packed crate to have its sha256; then
+  `scripts/sdk-licenses.sh` requires each unpacked SDK crate to hold LICENSE-MIT and LICENSE-APACHE
+  byte for byte as that commit's `tools/sdk/licenses`, `license = "MIT OR Apache-2.0"` alone in its
+  normalized `Cargo.toml`, no other licence or notice file and no GPL text. With no
+  candidate and no SDK on crates.io, the job **fails on
   purpose with `BLOCKED`**, so the end-to-end tests and the Blade build and run never show as
   green without having run.
 
 Pinned versions: Okkama 0.7.3 (archive sha256), Rust 1.97, `mysql:8.4.13` by digest, the SDK
-candidate by commit.
+candidate by commit and the sha256 of its three crates (`31325422a`, Okkama PR #1342).
 
 ## Layout
 
@@ -417,12 +422,27 @@ candidate by commit.
 | `native/` | The cdylib: SDK glue only (`native/src/lib.rs`). |
 | `core/` | The adapter over mysql_async: sessions, operations, values, failures. It does not use the SDK. |
 | `tests/` | `live.ok`, test SQL, expected README output. |
-| `scripts/` | The test server, test certificates, the consumer smoke and README extraction. |
+| `scripts/` | The test server, test certificates, the consumer smoke, README extraction, the SDK candidate packing and its licence check. |
 | `docs/design.md` | Client choice, threading and cancellation design. |
 | `docs/verification.md` | What was run where, with results. |
 
 ## License
 
-The owner has not chosen a license for this repository yet, so none is granted. The SDK it
-builds against is GPL-3.0-only. Applications that distribute the built library need a license
-compatible with that.
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+this package by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.
+
+The native library is built from `native/` and `core/` together with the Rust crates pinned in
+`native/Cargo.lock` and the Okkama Rust SDK. Those keep their own licenses, and whoever
+distributes a built library has to follow them too. The SDK crates (`okkama-ext`,
+`okkama-ext-abi`, `okkama-ext-macros`) are MIT OR Apache-2.0 from the SDK revision this package
+pins (Okkama `31325422a`, #1238) on; SDK revisions before it, such as d208221d1 and 183536218,
+were GPL-3.0-only.
