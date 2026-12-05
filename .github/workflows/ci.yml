@@ -44,15 +44,15 @@ env:
   # commit without all three (or sha256 without a commit) fails the "Where the
   # Rust SDK comes from" job. Both empty: the job uses crates.io if the SDK is
   # published there and fails with BLOCKED otherwise.
-  # The pin is cef6eed4c (branch license/sdk-mit-apache on release/074
+  # The pin is c3d053465 (branch license/sdk-mit-apache on release/074
   # 54f9821b4): the SDK under MIT OR Apache-2.0, each crate with LICENSE-MIT
   # and LICENSE-APACHE. It is NOT public yet: until Okkama-lang/okkama has the
   # commit, the checkout of the SDK sources fails. If it lands under another
   # SHA, the commit and the three sha256 are re-pinned in one change (the
   # sha256 do not depend on the SHA: the crates hold no VCS info).
-  OKKAMA_SDK_COMMIT: "cef6eed4cbcfdc4f9cd19798479297be3a987763"
+  OKKAMA_SDK_COMMIT: "c3d053465a2b4a99349fcabccc0756607134c168"
   OKKAMA_SDK_SHA256: >-
-    okkama-ext-0.1.0.crate=63dd4e2d03965e546f530e7c33e19f462e76bd953a8189cbf31f76bedc1a62b3,okkama-ext-abi-0.1.0.crate=4a66988b8a9700a1365d36cac1bf7b53bcc008388565a3daecae5e607d5bdf31,okkama-ext-macros-0.1.0.crate=b1371e19eeb31fb8c5aaf4041851a30177547e755dd6796b9afdad059e141f2b
+    okkama-ext-0.1.0.crate=033bca715b17d61834896c485557afe2df77c81c0700fd43a541d7c9f2c2c4ff,okkama-ext-abi-0.1.0.crate=c533945a0625fbe190828c546fcd93926c19a720cbaece9ae8633aafdd38da04,okkama-ext-macros-0.1.0.crate=b1371e19eeb31fb8c5aaf4041851a30177547e755dd6796b9afdad059e141f2b
   CARGO_TERM_COLOR: never
 
 jobs:
