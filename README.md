@@ -21,7 +21,7 @@ those jobs fail with `BLOCKED`.
 |---|---|---|
 | Okkama / Blade | 0.7.3 (release archives; 0.7.2 also verified) | Native extensions need ABI 1, which loads on Unix only. macOS arm64 and Linux x86_64 are fully verified; Linux x86_64 natively in CI with a packed SDK candidate (see [docs/verification.md](docs/verification.md)). |
 | Native ABI | 1 (`OKKAMA_EXT_ABI`) | Matched exactly by the host. |
-| Okkama Rust SDK | `okkama-ext` 0.1.0, revisions d208221d1 and candidate 43e69a8955ce (#1238) | **Not published** yet (no crates.io release). Packed locally from an Okkama source tree; see [Installation](#installation). |
+| Okkama Rust SDK | `okkama-ext` 0.1.0, revisions d208221d1, candidate 43e69a8955ce and 183536218 (#1238); CI pins `cef6eed4c` (the SDK under MIT OR Apache-2.0, on `release/074`), not public yet | **Not published** yet (no crates.io release). Packed locally from an Okkama source tree; see [Installation](#installation). |
 | Rust | 1.97 or newer, edition 2024 | Blade runs `cargo build --release --locked`. |
 | MySQL server | 8.4 LTS (tested 8.4.13) | `caching_sha2_password` and `mysql_native_password`. |
 | MariaDB server | 11.4 (tested 11.4.14) | The same test suites pass. |
@@ -411,7 +411,8 @@ The test settings are `MYSQL_TEST_HOST`, `MYSQL_TEST_PORT` (33061), `MYSQL_TEST_
   green without having run.
 
 Pinned versions: Okkama 0.7.3 (archive sha256), Rust 1.97, `mysql:8.4.13` by digest, the SDK
-candidate by commit.
+candidate by commit and the sha256 of its three crates (`cef6eed4c`, not public yet: until
+Okkama-lang/okkama has it, the native job cannot fetch it).
 
 ## Layout
 
@@ -442,7 +443,7 @@ any additional terms or conditions.
 
 The native library is built from `native/` and `core/` together with the Rust crates pinned in
 `native/Cargo.lock` and the Okkama Rust SDK. Those keep their own licenses, and whoever
-distributes a built library has to follow them too. At the SDK revision this package currently
-builds against, the SDK crates (`okkama-ext`, `okkama-ext-abi`, `okkama-ext-macros`) are
-GPL-3.0-only; a distributed library that links them may have to meet GPL-3.0 terms until it is
-built against an SDK under MIT OR Apache-2.0.
+distributes a built library has to follow them too. The SDK crates (`okkama-ext`,
+`okkama-ext-abi`, `okkama-ext-macros`) are MIT OR Apache-2.0 from the SDK revision this package
+pins (Okkama `cef6eed4c`, #1238) on; SDK revisions before it, such as d208221d1 and 183536218,
+were GPL-3.0-only.
