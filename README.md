@@ -62,7 +62,7 @@ trusted roots). `scripts/readme-examples.sh` extracts it from this README. CI co
 Blade project, and `scripts/consumer-smoke.sh` builds and runs it against the test server. It prints `Ada has a balance` and `total 350.5001`.
 
 <!-- example: quickstart -->
-```okkama
+```typescript
 module app;
 
 import "pkg/mysql/src/mysql" take MysqlDatabase, MysqlCredentials, MysqlTls, MysqlOptions,
@@ -124,7 +124,7 @@ async main() is int {
 Pooling, prepared statements and a deadline (prints `Grace`, then `timed out`):
 
 <!-- example: pool -->
-```okkama
+```typescript
 module app;
 
 import "pkg/mysql/src/mysql" take MysqlDatabase, MysqlCredentials, MysqlTls, MysqlOptions,
